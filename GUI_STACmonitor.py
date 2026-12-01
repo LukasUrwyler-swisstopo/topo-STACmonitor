@@ -1996,7 +1996,11 @@ class StacMonitorApp(tk.Tk):
                 f"item: {display}; {browser_url(env, iid, include_lang=False)}",
                 "asset: ",
             ]
-            for ak, href in asset_entries:
+            for i, (ak, href) in enumerate(asset_entries):
+                # Leerzeile zwischen den Assets hält Name und href als Paar
+                # zusammen – auch wenn der Editor lange URLs umbricht.
+                if i:
+                    lines.append("")
                 lines.append(ak)
                 lines.append(f"- {href}")
                 asset_count += 1

@@ -506,6 +506,16 @@ def test_download_export_item_line_carries_browser_link(monkeypatch):
         assert zeile == f"item: {iid}; {api.browser_url('PROD', iid, include_lang=False)}"
 
 
+def test_download_export_separates_assets_by_blank_line(monkeypatch):
+    # Jedes Asset ist eine eigene Gruppe (Name + href), durch eine Leerzeile
+    # getrennt – eindeutig lesbar auch bei Zeilenumbruch im Editor.
+    content = _run_export(monkeypatch, gui.StacMonitorApp._create_download_links)
+    block = content.split("\n\n\n")[0]
+    gruppen = block.split("asset: \n", 1)[1].split("\n\n")
+    assert gruppen == ["a.tif\n- https://x/a.tif",
+                       "b.copc.laz\n- https://x/b.copc.laz"]
+
+
 # ─── stac_api.load_proxy_url ───────────────────────────────────────────────
 
 def test_load_proxy_url_first_enabled_entry(tmp_path):
