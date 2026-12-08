@@ -107,8 +107,8 @@ abgekündigt – die Endpunkte stehen in `ENVIRONMENTS` in `api/stac_api.py`.
 - Python 3.11+ mit Tkinter (in der Standard-Windows-Installation enthalten)
 - Paket `requests` (`pip install requests`)
 - Für das angedockte Viewer-Fenster: Google Chrome oder Microsoft Edge.
-  Das Paket `pywin32` wird beim ersten Start bei Bedarf automatisch
-  nachinstalliert
+  Die Fenstersteuerung läuft über die Windows-API per `ctypes`
+  (Standardbibliothek) – kein `pywin32`, keine Installation zur Laufzeit
 
 ## Einrichtung
 

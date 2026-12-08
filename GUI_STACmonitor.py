@@ -14,14 +14,10 @@ Proxy:       proxys/proxy_config.json (optional, sonst proxy-bvcol.admin.ch:8080
 """
 
 import ctypes
-import importlib
 import json
 import os
 import re
-import site
 import subprocess
-import sys
-import sysconfig
 import tempfile
 import threading
 import time
@@ -38,7 +34,7 @@ from tkinter import ttk, messagebox, scrolledtext, filedialog
 
 from api.stac_api import (
     COLLECTION_ID, ENVIRONMENTS, AUFTRAGSTYPEN, EXT_PRESETS,
-    LARGE_ASSET_THRESHOLD_BYTES, PROXY_URL,
+    LARGE_ASSET_THRESHOLD_BYTES,
     get_item_direct, get_collection_items, filter_items,
     check_asset_info, download_asset, browser_url, asset_area,
     stac_item_year, stac_item_area, stac_item_acq_date,
@@ -46,42 +42,97 @@ from api.stac_api import (
     is_thumbnail_asset, map_viewer_url, embed_viewer_url, union_bbox,
 )
 
-# Firmenproxy für pip, falls die direkte Verbindung zu PyPI im Bundesnetz
-# fehlschlägt – derselbe Proxy wie in stac_api.py (proxys/proxy_config.json).
-_PIP_PROXY = PROXY_URL
+# Win32-API (user32.dll) für das angedockte Viewer-Fenster direkt über ctypes
+# aus der Standardbibliothek statt über pywin32: keine Paketinstallation zur
+# Laufzeit nötig. Im Bundesnetz scheitert pip ohnehin (Firewall/TLS-Inspection
+# des Proxys), und auf den VDIs sind Installationen nicht erlaubt.
+# Konstanten aus WinUser.h.
+_GWL_STYLE        = -16
+_WS_CAPTION       = 0x00C00000
+_WS_THICKFRAME    = 0x00040000
+_SWP_NOZORDER     = 0x0004
+_SWP_NOACTIVATE   = 0x0010
+_SWP_FRAMECHANGED = 0x0020
+
+try:
+    from ctypes import wintypes
+except (ImportError, ValueError):   # Nicht-Windows (ältere Python-Versionen)
+    wintypes = None
 
 
-def _ensure_win32_modules():
-    """Stellt win32con/win32gui/win32process bereit (für das angedockte
-    Viewer-Fenster). Fehlt pywin32, wird es beim ersten Start automatisch per
-    pip nachinstalliert – kein manuelles "pip install pywin32" nötig. Ein
-    reines "try import, pip install, import" reicht dafür nicht: pywin32 hängt
-    seine Unterordner über eine .pth-Datei in sys.path, die von site.py nur
-    beim Interpreter-Start verarbeitet wird. site.addsitedir() stösst diese
-    Verarbeitung zur Laufzeit erneut an, sodass der Import ohne Neustart des
-    Tools klappt."""
+def _load_user32():
+    """Lädt user32.dll mit expliziten Funktionssignaturen. Ohne argtypes/
+    restype würde ctypes Fensterhandles als 32-bit-int übergeben und auf
+    64-bit-Systemen abschneiden. Eigene WinDLL-Instanz, damit die Signaturen
+    nicht die ctypes.windll.user32-Aufrufe an anderer Stelle beeinflussen.
+    Gibt (None, None) zurück, wenn kein Windows vorliegt."""
+    if wintypes is None:
+        return None, None
     try:
-        import win32con, win32gui, win32process
-        return win32con, win32gui, win32process, True
-    except ImportError:
-        pass
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        hwnd, c_int = wintypes.HWND, ctypes.c_int
+        signatures = {
+            "EnumWindows":              (wintypes.BOOL,  [enum_proc, wintypes.LPARAM]),
+            "IsWindow":                 (wintypes.BOOL,  [hwnd]),
+            "IsWindowVisible":          (wintypes.BOOL,  [hwnd]),
+            "GetWindowThreadProcessId": (wintypes.DWORD, [hwnd, ctypes.POINTER(wintypes.DWORD)]),
+            "GetClassNameW":            (c_int,          [hwnd, wintypes.LPWSTR, c_int]),
+            "GetWindowRect":            (wintypes.BOOL,  [hwnd, ctypes.POINTER(wintypes.RECT)]),
+            "GetWindowLongW":           (wintypes.LONG,  [hwnd, c_int]),
+            "SetWindowLongW":           (wintypes.LONG,  [hwnd, c_int, wintypes.LONG]),
+            "SetWindowPos":             (wintypes.BOOL,  [hwnd, hwnd, c_int, c_int,
+                                                          c_int, c_int, wintypes.UINT]),
+        }
+        for name, (restype, argtypes) in signatures.items():
+            fn = getattr(u32, name)
+            fn.restype, fn.argtypes = restype, argtypes
+        return u32, enum_proc
+    except (AttributeError, OSError):
+        return None, None
 
-    for extra_args in ([], ["--proxy", _PIP_PROXY]):
+
+_user32, _WNDENUMPROC = _load_user32()
+_WIN32_AVAILABLE = _user32 is not None
+
+
+def _win_pid(hwnd: int) -> int:
+    pid = wintypes.DWORD()
+    _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value
+
+
+def _win_class_name(hwnd: int) -> str:
+    buf = ctypes.create_unicode_buffer(256)
+    _user32.GetClassNameW(hwnd, buf, len(buf))
+    return buf.value
+
+
+def _win_size(hwnd: int) -> Tuple[int, int]:
+    rect = wintypes.RECT()
+    if not _user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return 0, 0
+    return rect.right - rect.left, rect.bottom - rect.top
+
+
+def _find_top_window(predicate) -> Optional[int]:
+    """Erstes sichtbares Top-Level-Fenster (EnumWindows), für das
+    predicate(hwnd) True liefert, sonst None. Ausnahmen im Callback würden
+    von ctypes nur auf stderr ausgegeben und die Aufzählung abbrechen,
+    daher werden sie hier abgefangen und das Fenster übersprungen."""
+    found: List[int] = []
+
+    def _cb(hwnd, _lparam):
         try:
-            subprocess.check_call(
-                [sys.executable, "-m", "pip", "install", "--quiet", "pywin32"] + extra_args,
-                timeout=120)
-            for p in {sysconfig.get_path("purelib"), sysconfig.get_path("platlib")}:
-                site.addsitedir(p)
-            importlib.invalidate_caches()
-            import win32con, win32gui, win32process
-            return win32con, win32gui, win32process, True
+            if _user32.IsWindowVisible(hwnd) and predicate(hwnd):
+                found.append(hwnd)
+                return False   # Treffer → Aufzählung beenden
         except Exception:
-            continue
-    return None, None, None, False
+            pass
+        return True
 
-
-win32con, win32gui, win32process, _WIN32_AVAILABLE = _ensure_win32_modules()
+    _user32.EnumWindows(_WNDENUMPROC(_cb), 0)
+    return found[0] if found else None
 
 # App-Modus-fähige Chromium-Browser fürs Viewer-Fenster: Chrome bevorzugt,
 # Edge als Fallback (Firmenumgebung hat oft nur Edge, kein separates Chrome).
@@ -2312,9 +2363,8 @@ class StacMonitorApp(tk.Tk):
         if not _WIN32_AVAILABLE:
             messagebox.showerror(
                 "Viewer nicht verfügbar",
-                "Das Modul 'pywin32' konnte nicht automatisch installiert werden "
-                "(kein pip/Internetzugriff?) – ohne dieses Modul kann das "
-                "Viewer-Fenster nicht neben dem Hauptfenster positioniert werden.")
+                "Das angedockte Viewer-Fenster benötigt die Windows-API "
+                "(user32.dll) und ist nur unter Windows verfügbar.")
             return
         browser = _find_browser_exe()
         if not browser:
@@ -2370,30 +2420,24 @@ class StacMonitorApp(tk.Tk):
         while time.time() < deadline and not hwnd_found:
             strict = time.time() < broaden_at
 
-            def _cb(hwnd, _):
-                nonlocal hwnd_found
-                if hwnd_found or not win32gui.IsWindowVisible(hwnd):
-                    return
-                _, wpid = win32process.GetWindowThreadProcessId(hwnd)
-                if wpid != pid:
-                    return
+            def _match(hwnd) -> bool:
+                if _win_pid(hwnd) != pid:
+                    return False
                 if strict:
-                    if win32gui.GetClassName(hwnd) == "Chrome_WidgetWin_1":
-                        hwnd_found = hwnd
-                    return
-                left, top, right, bottom = win32gui.GetWindowRect(hwnd)
-                if (right - left) >= 200 and (bottom - top) >= 200:
-                    hwnd_found = hwnd
-            win32gui.EnumWindows(_cb, None)
+                    return _win_class_name(hwnd) == "Chrome_WidgetWin_1"
+                w, h = _win_size(hwnd)
+                return w >= 200 and h >= 200
+
+            hwnd_found = _find_top_window(_match)
             if not hwnd_found:
                 time.sleep(0.25)
 
         if not hwnd_found:
             return
 
-        style = win32gui.GetWindowLong(hwnd_found, win32con.GWL_STYLE)
-        style &= ~win32con.WS_CAPTION & ~win32con.WS_THICKFRAME
-        win32gui.SetWindowLong(hwnd_found, win32con.GWL_STYLE, style)
+        style = _user32.GetWindowLongW(hwnd_found, _GWL_STYLE)
+        _user32.SetWindowLongW(hwnd_found, _GWL_STYLE,
+                               style & ~(_WS_CAPTION | _WS_THICKFRAME))
 
         self._viewer_hwnd = hwnd_found
         self.after(0, self._reposition_viewer_window)
@@ -2401,7 +2445,7 @@ class StacMonitorApp(tk.Tk):
     def _reposition_viewer_window(self):
         if not _WIN32_AVAILABLE or not self._viewer_hwnd:
             return
-        if not win32gui.IsWindow(self._viewer_hwnd):
+        if not _user32.IsWindow(self._viewer_hwnd):
             self._viewer_hwnd      = None
             self._viewer_proc      = None
             self._viewer_shown_key = None
@@ -2410,9 +2454,9 @@ class StacMonitorApp(tk.Tk):
         y = self.winfo_y()
         w = max(self.winfo_width(), 480)
         h = max(self.winfo_height(), 480)
-        win32gui.SetWindowPos(
+        _user32.SetWindowPos(
             self._viewer_hwnd, None, x, y, w, h,
-            win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE | win32con.SWP_FRAMECHANGED)
+            _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_FRAMECHANGED)
 
     def _on_main_window_configure(self, event):
         if event.widget is not self:

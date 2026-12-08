@@ -534,5 +534,39 @@ def test_load_proxy_url_fallback(tmp_path):
     assert api.load_proxy_url(kaputt) == api._DEFAULT_PROXY_URL
 
 
+# ─── GUI_STACmonitor Win32-API (ctypes statt pywin32) ──────────────────────
+
+_nur_windows = pytest.mark.skipif(not gui._WIN32_AVAILABLE,
+                                  reason="Win32-API nur unter Windows")
+
+
+@_nur_windows
+def test_find_top_window_ohne_treffer():
+    # EnumWindows inkl. Callback-Signatur funktioniert; kein Treffer -> None
+    assert gui._find_top_window(lambda hwnd: False) is None
+
+
+@_nur_windows
+def test_find_top_window_ausnahme_im_predicate():
+    # Eine Ausnahme im Callback darf weder durchschlagen noch einen Treffer liefern
+    def _fehler(hwnd):
+        raise RuntimeError("Test")
+    assert gui._find_top_window(_fehler) is None
+
+
+@_nur_windows
+def test_win_helpers_auf_sichtbarem_fenster():
+    # Das Handle aus dem Callback bleibt gültig (auf 64-bit nicht
+    # abgeschnitten) und liefert PID, Klassenname und Grösse.
+    hwnd = gui._find_top_window(lambda h: True)
+    if hwnd is None:
+        pytest.skip("kein sichtbares Fenster (z.B. ohne Desktop-Sitzung)")
+    assert gui._user32.IsWindow(hwnd)
+    assert gui._win_pid(hwnd) > 0
+    assert gui._win_class_name(hwnd)
+    w, h = gui._win_size(hwnd)
+    assert w >= 0 and h >= 0
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
