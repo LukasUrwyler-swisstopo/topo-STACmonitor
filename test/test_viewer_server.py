@@ -9,9 +9,11 @@ Aufruf:  pytest test/test_viewer_server.py
 import http.client
 import importlib.util
 import json
+import pathlib
 import re
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -110,7 +112,7 @@ def make_server():
 
 
 def _request(srv, path, headers=None, method="GET"):
-    host, port = srv.base_url.removeprefix("http://").split(":")
+    host, port = urlsplit(srv.base_url).netloc.split(":")
     conn = http.client.HTTPConnection(host, int(port), timeout=10)
     try:
         conn.request(method, path, headers=headers or {})
@@ -144,6 +146,23 @@ def test_static_path_traversal_rejected(make_server, tmp_path):
     assert _request(srv, "/static/ok.txt")[0] == 200
     assert _request(srv, "/static/../geheim.txt")[0] == 404
     assert _request(srv, "/static/%2e%2e/geheim.txt")[0] == 404
+
+
+def test_static_works_without_path_is_relative_to(make_server, tmp_path, monkeypatch):
+    # Python 3.6 (Firmenumgebung) kennt Path.is_relative_to nicht (erst 3.9):
+    # Der Server darf es nicht brauchen, sonst ERR_EMPTY_RESPONSE in Edge.
+    monkeypatch.delattr(pathlib.PurePath, "is_relative_to", raising=False)
+    test_static_path_traversal_rejected(make_server, tmp_path)
+
+
+def test_unexpected_error_becomes_500(make_server):
+    # Interner Fehler (hier: nicht JSON-serialisierbares Theme) → sichtbare
+    # 500-Antwort mit Fehlertext statt leerer Antwort.
+    srv = make_server()
+    srv.set_theme("dark", {"panel": object()})
+    status, _, body = _request(srv, "/api/theme")
+    assert status == 500
+    assert "TypeError" in body.decode("utf-8")
 
 
 def test_unknown_path_404(make_server):

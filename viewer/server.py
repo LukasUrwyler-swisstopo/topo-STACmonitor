@@ -71,6 +71,16 @@ _CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 OpenAssetFn = Callable[[str, Optional[str], str], object]
 
 
+def _is_within(path: Path, root: Path) -> bool:
+    """Liegt ``path`` unterhalb von ``root``? Ersatz für Path.is_relative_to,
+    das erst ab Python 3.9 existiert (Firmenumgebung: 3.6)."""
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
 class _Handler(BaseHTTPRequestHandler):
     server: "_Server"
     protocol_version = "HTTP/1.1"   # Keep-Alive für die vielen Range-Requests
@@ -82,6 +92,23 @@ class _Handler(BaseHTTPRequestHandler):
         self._dispatch(send_body=False)
 
     def _dispatch(self, send_body: bool):
+        try:
+            self._route(send_body)
+        except _CLIENT_GONE:
+            raise
+        except Exception as exc:
+            # Unerwarteter Fehler: als HTTP 500 mit Fehlertext im Viewer-Fenster
+            # zeigen. Ohne Antwort schliesst socketserver die Verbindung
+            # stillschweigend, der Browser meldet dann nur ERR_EMPTY_RESPONSE.
+            _log.exception("Viewer-Server: Fehler bei Anfrage %s", self.path)
+            self.close_connection = True
+            try:
+                self.send_error(HTTPStatus.INTERNAL_SERVER_ERROR,
+                                explain=f"{type(exc).__name__}: {exc}")
+            except Exception:
+                pass
+
+    def _route(self, send_body: bool):
         # Schutz gegen DNS-Rebinding: nur Anfragen, die explizit an diesen
         # lokalen Server adressiert sind.
         if self.headers.get("Host", "") not in self.server.allowed_hosts:
@@ -115,7 +142,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         # Pfad-Traversal ("../") abweisen: nur Dateien unterhalb von static/
-        if not target.is_relative_to(root) or not target.is_file():
+        if not _is_within(target, root) or not target.is_file():
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         try:
