@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="de" class="theme-pending">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Punktwolke</title>
+<link rel="stylesheet" href="viewer.css">
+<script>
+  // Rückfallebene, falls main.js nicht startet: Bedienelemente trotzdem zeigen
+  setTimeout(() => document.documentElement.classList.remove("theme-pending"), 1500);
+</script>
+<script type="importmap">
+  { "imports": { "three": "./vendor/three.module.min.js" } }
+</script>
+<script type="module" src="js/main.js"></script>
+</head>
+<body>
+<canvas id="view"></canvas>
+
+<div id="panel" class="panel">
+  <div id="title">Punktwolke</div>
+  <div id="meta"></div>
+  <button id="home" title="Ganze Punktwolke von oben anzeigen (Norden oben)">⌂ Zoom to COPC</button>
+  <label class="row">Darstellung
+    <select id="colorMode">
+      <option value="elevation">Höhe</option>
+      <option value="intensity">Intensität</option>
+      <option value="classification">Klassifikation</option>
+      <option value="rgb" id="rgbOption" hidden>RGB</option>
+    </select>
+  </label>
+  <label class="row" title="Zufällige, gleichmässige Ausdünnung der dargestellten Punkte">Ausdünnung
+    <select id="thinning">
+      <option value="1">Keine</option>
+      <option value="0.5">Jeder 2. Punkt</option>
+      <option value="0.25">Jeder 4. Punkt</option>
+      <option value="0.1">Jeder 10. Punkt</option>
+      <option value="0.05">Jeder 20. Punkt</option>
+    </select>
+  </label>
+  <label class="row check" title="Eye-Dome-Lighting: Schattierung an Tiefenkanten für bessere 3D-Wirkung">
+    <input id="edl" type="checkbox" checked> Shadow (EDL)
+  </label>
+  <div id="legend" class="legend"></div>
+  <div class="help">
+    Links ziehen: verschieben · Mausrad: zoomen<br>
+    Mausrad gedrückt / rechts ziehen: 3D drehen<br>
+    Doppelklick: heranfliegen · N: einnorden
+  </div>
+</div>
+
+<div id="north" title="Klicken: Ansicht nach Norden ausrichten">N</div>
+<div id="statusbar" class="panel"><span id="stats"></span></div>
+<div id="coords" class="panel"></div>
+<div id="pivot" hidden></div>
+<div id="message" class="panel" hidden></div>
+</body>
+</html>

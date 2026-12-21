@@ -8,6 +8,9 @@ in einer Baumansicht. Funktionen:
   - Item-JSON Detailansicht (Doppelklick oder Rechtsklick)
   - URL in Zwischenablage kopieren, im Browser öffnen
   - Export der Auswahl als STAC-1.0.0-ItemCollection (Button "STAC-JSON")
+  - Angedockter Viewer: COPC-Punktwolken im eigenen 3D-Viewer, GeoTIFFs im
+    eigenen Raster-Viewer mit Landeskarte (viewer/, lokaler Server), KML der
+    EBO/EBN-Tagesübersichten in map.geo.admin.ch
 
 Kein Login nötig (STAC-API für Lesezugriffe öffentlich).
 Proxy:       proxys/proxy_config.json (optional, sonst proxy-bvcol.admin.ch:8080)
@@ -38,9 +41,11 @@ from api.stac_api import (
     get_item_direct, get_collection_items, filter_items,
     check_asset_info, download_asset, browser_url, asset_area,
     stac_item_year, stac_item_area, stac_item_acq_date,
-    build_stac_item, is_cog_asset, is_ebo_ebn_asset, ebo_ebn_kml_item_id,
+    build_stac_item, is_cog_asset, is_copc_asset, is_ebo_ebn_asset, ebo_ebn_kml_item_id,
     is_thumbnail_asset, map_viewer_url, embed_viewer_url, union_bbox,
+    open_asset_stream, probe_geotiff, raster_viewer_supports,
 )
+from viewer.server import ViewerServer
 
 # Win32-API (user32.dll) für das angedockte Viewer-Fenster direkt über ctypes
 # aus der Standardbibliothek statt über pywin32: keine Paketinstallation zur
@@ -397,6 +402,8 @@ class StacMonitorApp(tk.Tk):
     _DESELECT_ALL_BTN_LABEL = "Alles abwählen"
     _COLLAPSE_ALL_BTN_LABEL = "Alle einklappen"
     _EXPAND_ALL_BTN_LABEL   = "Alle aufklappen"
+    _VIEWER_WIN_BTN_LABEL      = "GUI Viewer öffnen"
+    _VIEWER_DESELECT_BTN_LABEL = "Viewer: nur 1 Asset – abwählen"
     # Items mit dieser Zeichenfolge im Namen (Tagesübersicht-Items mit
     # KML-Platzhalter, feste Zeit 23:59:59 – siehe stac_api._KML_DAILY_SUFFIX)
     # haben planmässig nie ein Thumbnail und sind im "ITEMs ohne Thumbnail"-
@@ -435,7 +442,7 @@ class StacMonitorApp(tk.Tk):
         self._nodes: Dict[str, Dict] = {}
         # Prüfergebnisse: {item_id: {asset_key: {status, size_bytes, last_modified}}}
         self._asset_info: Dict[str, Dict[str, Dict]] = {}
-        # Export-Auswahl je Asset-Knoten (tree_iid → bool). Fehlender Eintrag = gewählt.
+        # Export-Auswahl je Asset-Knoten (tree_iid → bool). Fehlender Eintrag = nicht gewählt.
         self._checked: Dict[str, bool] = {}
         # Wird nach dem ersten "Assets prüfen (HEAD)"-Lauf True -> schaltet den
         # "Nur Fehler-Assets anzeigen"-Filter frei.
@@ -466,6 +473,9 @@ class StacMonitorApp(tk.Tk):
         self._viewer_shown_key: Optional[Tuple[str, str]] = None
         self._viewer_profile_dir: Optional[str] = None
         self._reposition_job: Optional[str] = None
+        # Lokaler HTTP-Server für den Punktwolken-Viewer (COPC); startet erst
+        # beim ersten Öffnen einer Punktwolke.
+        self._viewer_server: Optional[ViewerServer] = None
 
         self._build_ui()
         self._apply_theme(True)
@@ -728,8 +738,8 @@ class StacMonitorApp(tk.Tk):
         self._map_viewer_btn.pack(side="left", padx=(0, 4))
 
         self._viewer_win_btn = ttk.Button(
-            row3, text="GUI Viewer öffnen",
-            command=self._open_viewer_window, state="disabled")
+            row3, text=self._VIEWER_WIN_BTN_LABEL,
+            command=self._on_viewer_win_btn, state="disabled")
         self._viewer_win_btn.pack(side="left")
 
     def _build_tree(self, parent):
@@ -991,6 +1001,7 @@ class StacMonitorApp(tk.Tk):
             activebackground=T["sel_bg"], activeforeground=T["sel_fg"])
 
         self._set_titlebar_dark(dark)
+        self._sync_viewer_theme()
 
     def _set_titlebar_dark(self, dark: bool):
         if not self.winfo_ismapped():
@@ -1584,6 +1595,27 @@ class StacMonitorApp(tk.Tk):
             text=self._DESELECT_ALL_BTN_LABEL if any_checked
                  else self._SELECT_ALL_BTN_LABEL,
             style="Amber.TButton" if any_checked else "TButton")
+        # Läuft bei jeder Auswahländerung – daher hier auch der Viewer-Button
+        self._refresh_viewer_btn()
+
+    def _refresh_viewer_btn(self):
+        """Viewer-Button nach Auswahl: grün bei genau einem Asset, ohne
+        Auswahl Standardfarbe. Bei mehreren (der Viewer zeigt nur eines) wird
+        er – amber wie die übrigen Abwahl-Buttons – zum Abwahl-Button (siehe
+        _on_viewer_win_btn); der Text nennt dann auch den Grund."""
+        n = len(self._checked_asset_nodes())
+        style = "Green.TButton" if n == 1 else "Amber.TButton" if n > 1 else "TButton"
+        text = self._VIEWER_DESELECT_BTN_LABEL if n > 1 else self._VIEWER_WIN_BTN_LABEL
+        self._viewer_win_btn.config(style=style, text=text)
+
+    def _on_viewer_win_btn(self):
+        """Doppelfunktion: bei mehreren gewählten Assets Abwahl (danach
+        wieder 'GUI Viewer öffnen'), sonst Viewer öffnen. Entschieden wird zum
+        Klickzeitpunkt, nicht über den angezeigten Text."""
+        if len(self._checked_asset_nodes()) > 1:
+            self._deselect_all(self._viewer_win_btn)
+        else:
+            self._open_viewer_window()
 
     def _refresh_item_glyph(self, item_id: str,
                             asset_nids: Optional[List[str]] = None):
@@ -1646,10 +1678,11 @@ class StacMonitorApp(tk.Tk):
         # stellt sonst wieder den Button-Text von vor dem Klick her.
         self._refresh_select_toggle_btn()
 
-    def _deselect_all(self):
+    def _deselect_all(self, spinner_btn: Optional[ttk.Button] = None):
         """Master-Abwahl: verwirft die GESAMTE Auswahl – auch Assets, die durch
         den aktuellen Filter (Extension, 'Fehlerhafte anzeigen', 'Assets ohne
-        Description' usw.) gerade ausgeblendet sind."""
+        Description' usw.) gerade ausgeblendet sind. spinner_btn: Button, der
+        den Busy-Zustand zeigt (Standard: Auswahl-Toggle)."""
         def _clear_all():
             # Nur tatsächlich ausgewählte UND sichtbare Zeilen neu zeichnen –
             # ausgeblendete Auswahl wird einfach mit verworfen.
@@ -1658,7 +1691,7 @@ class StacMonitorApp(tk.Tk):
             self._checked.clear()
             self._update_rows(checked_visible)
         self._run_blocking_with_spinner(
-            self._select_toggle_btn, "Wähle ab …", _clear_all)
+            spinner_btn or self._select_toggle_btn, "Wähle ab …", _clear_all)
         self._refresh_select_toggle_btn()
         # Bei leerer Filteransicht wieder sperren (siehe _toggle_tree_buttons).
         if not self._nodes:
@@ -2320,11 +2353,13 @@ class StacMonitorApp(tk.Tk):
 
         d = checked[0]
         item, ak, href = d["item"], d["asset_key"], d["href"]
-        if not (is_cog_asset(href) or is_ebo_ebn_asset(ak) or is_ebo_ebn_asset(href)):
+        if not (is_cog_asset(href) or is_copc_asset(href)
+                or is_ebo_ebn_asset(ak) or is_ebo_ebn_asset(href)):
             messagebox.showwarning(
                 "Nicht darstellbar",
-                f"Das Asset '{ak}' ist weder ein GeoTIFF (.tif/.tiff) noch ein "
-                "EBO/EBN-Foto (.jpg) und kann daher nicht im Viewer dargestellt werden.")
+                f"Das Asset '{ak}' ist weder ein GeoTIFF (.tif/.tiff), eine "
+                "COPC-Punktwolke (.copc.laz) noch ein EBO/EBN-Foto (.jpg) und "
+                "kann daher nicht im Viewer dargestellt werden.")
             return
 
         key = (item["id"], ak)
@@ -2335,8 +2370,26 @@ class StacMonitorApp(tk.Tk):
                 return
             self._close_viewer_window()
 
+        if is_copc_asset(href):
+            url = self._local_viewer_url("pointcloud", href, ak)
+            if url:
+                self._launch_viewer_window(url, key, f"{item['id']} (COPC) / {href}")
+            return
+
         if is_cog_asset(href):
-            self._launch_viewer_window(item, "COG", href, key, fit_to_bbox=True)
+            # Format aus dem TIFF-Header bestimmen (Netzwerk, daher im
+            # Hintergrundthread): eigener Raster-Viewer, falls er es lesen kann.
+            self._log_write(f"[Viewer-Fenster] Prüfe GeoTIFF-Header {item['id']} / {ak} …\n")
+
+            def _probe():
+                try:
+                    info = probe_geotiff(href)
+                except Exception as exc:
+                    self._log_write(f"[Viewer-Fenster] Header nicht lesbar ({exc}) – "
+                                    "öffne map.geo.admin.ch\n")
+                    info = None
+                self.after(0, lambda: self._on_cog_probed(item, ak, href, key, info))
+            threading.Thread(target=_probe, daemon=True).start()
             return
 
         # EBO/EBN-Foto: zugehöriges Tages-KML auflösen – ggf. Netzwerkzugriff,
@@ -2356,10 +2409,66 @@ class StacMonitorApp(tk.Tk):
                 f"Für {item['id']} / {ak} konnte kein zugehöriges Tages-KML "
                 "gefunden werden.")
             return
-        self._launch_viewer_window(item, "KML", kml_href, key, fit_to_bbox=False)
+        self._launch_map_viewer_window(item, "KML", kml_href, key, fit_to_bbox=False)
 
-    def _launch_viewer_window(self, item: Dict, layer_type: str, layer_href: str,
-                               key: Tuple[str, str], fit_to_bbox: bool):
+    def _on_cog_probed(self, item: Dict, ak: str, href: str, key: Tuple[str, str],
+                       info: Optional[Dict]):
+        """GeoTIFFs im eigenen Raster-Viewer (u.a. 16-bit NRGB und 8-bit RGBN,
+        die map.geo.admin.ch falsch darstellt, sowie DSM mit Höhenfarben);
+        nicht unterstützte Formate wie bisher in map.geo.admin.ch."""
+        if info is not None and raster_viewer_supports(info):
+            url = self._local_viewer_url("raster", href, ak)
+            if url:
+                self._launch_viewer_window(
+                    url, key, f"{item['id']} (Raster {info['samples']} "
+                              f"Band/Bänder, {info['bits']} bit) / {href}")
+            return
+        self._launch_map_viewer_window(item, "COG", href, key, fit_to_bbox=True)
+
+    def _local_viewer_url(self, kind: str, href: str, title: str) -> Optional[str]:
+        """URL des eigenen Viewers ("pointcloud" für COPC, "raster" für
+        GeoTIFFs); startet dafür bei Bedarf den lokalen Viewer-Server
+        (nur 127.0.0.1). None bei Fehler."""
+        try:
+            if self._viewer_server is None:
+                self._viewer_server = ViewerServer(open_asset_stream)
+                self._sync_viewer_theme()
+            self._viewer_server.start()
+            if kind == "pointcloud":
+                return self._viewer_server.pointcloud_url(href, title=title)
+            return self._viewer_server.raster_url(href, title=title)
+        except OSError as e:
+            messagebox.showerror(
+                "Viewer nicht verfügbar",
+                f"Der lokale Server für die eigenen Viewer konnte nicht "
+                f"gestartet werden:\n{e}")
+            return None
+
+    def _sync_viewer_theme(self):
+        """Gibt das aktuelle GUI-Theme (Dark/Hell) an die eigenen Viewer
+        weiter; ein offener Viewer übernimmt die Farben selbständig."""
+        if self._viewer_server is not None:
+            self._viewer_server.set_theme("dark" if self._dark else "light",
+                                          DARK if self._dark else LIGHT)
+
+    def _viewer_geometry(self) -> Tuple[int, int, int, int]:
+        """Position/Grösse (x, y, w, h) des angedockten Viewers: rechts neben
+        dem Hauptfenster, gleich gross, mindestens 480×480."""
+        x = self.winfo_x() + self.winfo_width()
+        y = self.winfo_y()
+        w = max(self.winfo_width(), 480)
+        h = max(self.winfo_height(), 480)
+        return x, y, w, h
+
+    def _launch_map_viewer_window(self, item: Dict, layer_type: str, layer_href: str,
+                                   key: Tuple[str, str], fit_to_bbox: bool):
+        """Angedockter map.geo.admin.ch-Viewer (Embed) für COG- und KML-Layer."""
+        self.update_idletasks()
+        _, _, w, h = self._viewer_geometry()
+        url = embed_viewer_url(item, f"{layer_type}|{layer_href}", w, h, fit_to_bbox=fit_to_bbox)
+        self._launch_viewer_window(url, key, f"{item['id']} ({layer_type}) / {layer_href}")
+
+    def _launch_viewer_window(self, url: str, key: Tuple[str, str], log_label: str):
         if not _WIN32_AVAILABLE:
             messagebox.showerror(
                 "Viewer nicht verfügbar",
@@ -2374,13 +2483,13 @@ class StacMonitorApp(tk.Tk):
                 "gefunden. Das Viewer-Fenster benötigt einen der beiden Browser.")
             return
 
-        self.update_idletasks()
-        x = self.winfo_x() + self.winfo_width()
-        y = self.winfo_y()
-        w = max(self.winfo_width(), 480)
-        h = max(self.winfo_height(), 480)
+        # Asynchrone Abläufe (Header-Prüfung, KML-Suche) können sich bei
+        # schnellem Klicken überholen: immer nur ein angedocktes Fenster.
+        if self._viewer_proc and self._viewer_proc.poll() is None:
+            self._close_viewer_window()
 
-        url = embed_viewer_url(item, f"{layer_type}|{layer_href}", w, h, fit_to_bbox=fit_to_bbox)
+        self.update_idletasks()
+        x, y, w, h = self._viewer_geometry()
 
         if self._viewer_profile_dir is None:
             self._viewer_profile_dir = tempfile.mkdtemp(prefix="stac_monitor_viewer_")
@@ -2399,7 +2508,7 @@ class StacMonitorApp(tk.Tk):
         self._viewer_proc        = proc
         self._viewer_hwnd        = None
         self._viewer_shown_key   = key
-        self._log_write(f"[Viewer-Fenster] {item['id']} ({layer_type}) / {layer_href}\n{url}\n")
+        self._log_write(f"[Viewer-Fenster] {log_label}\n{url}\n")
 
         threading.Thread(target=self._wait_and_style_viewer_window,
                           args=(proc.pid,), daemon=True).start()
@@ -2450,10 +2559,7 @@ class StacMonitorApp(tk.Tk):
             self._viewer_proc      = None
             self._viewer_shown_key = None
             return
-        x = self.winfo_x() + self.winfo_width()
-        y = self.winfo_y()
-        w = max(self.winfo_width(), 480)
-        h = max(self.winfo_height(), 480)
+        x, y, w, h = self._viewer_geometry()
         _user32.SetWindowPos(
             self._viewer_hwnd, None, x, y, w, h,
             _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_FRAMECHANGED)
@@ -2477,6 +2583,8 @@ class StacMonitorApp(tk.Tk):
 
     def _on_app_close(self):
         self._close_viewer_window()
+        if self._viewer_server is not None:
+            self._viewer_server.stop()
         self.destroy()
 
     # ── Logging ───────────────────────────────────────────────────────────────

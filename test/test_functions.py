@@ -570,3 +570,132 @@ def test_win_helpers_auf_sichtbarem_fenster():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+# ─── stac_api.parse_geotiff_header / needs_raster_viewer ────────────────────
+
+def _tiff_header(entries, big=False, order="<"):
+    """Minimaler TIFF/BigTIFF-Header mit einem IFD. entries: [(tag, typ, werte)];
+    Werte, die nicht inline passen, folgen hinter dem IFD (wie bei GDAL)."""
+    import struct
+    fmt = {3: "H", 4: "I", 16: "Q"}
+    off = "Q" if big else "I"
+    head = (b"II" if order == "<" else b"MM") + (
+        struct.pack(order + "HHHQ", 43, 8, 0, 16) if big else struct.pack(order + "HI", 42, 8))
+    inline = 8 if big else 4
+    extra_pos = len(head) + (8 if big else 2) + len(entries) * (20 if big else 12) + inline
+    body, extra = struct.pack(order + ("Q" if big else "H"), len(entries)), b""
+    for tag, typ, vals in entries:
+        raw = struct.pack(order + fmt[typ] * len(vals), *vals)
+        if len(raw) <= inline:
+            value = raw.ljust(inline, b"\0")
+        else:
+            value = struct.pack(order + off, extra_pos + len(extra))
+            extra += raw
+        body += struct.pack(order + "HH", tag, typ) + struct.pack(order + off, len(vals)) + value
+    return head + body + b"\0" * inline + extra
+
+
+# Bildstruktur-Tags (BitsPerSample 258, Compression 259, Photometric 262,
+# SamplesPerPixel 277, Predictor 317, ExtraSamples 338, SampleFormat 339)
+# wie in den Assets der Collection
+_NRGB_16BIT = [(258, 3, [16] * 4), (259, 3, [5]), (262, 3, [1]), (277, 3, [4]), (338, 3, [0, 0, 0])]
+_RGBN_8BIT = [(258, 3, [8] * 4), (259, 3, [8]), (262, 3, [2]), (277, 3, [4]), (317, 3, [2]), (338, 3, [0])]
+_DOP_JPEG = [(258, 3, [8] * 3), (259, 3, [7]), (262, 3, [6]), (277, 3, [3])]
+_HILLSHADE_JPEG = [(258, 3, [8]), (259, 3, [7]), (262, 3, [1]), (277, 3, [1])]
+_DSM_FLOAT = [(258, 3, [32]), (259, 3, [5]), (262, 3, [1]), (277, 3, [1]), (339, 3, [3])]
+_DIFF_FLOAT_PRED3 = [(258, 3, [32]), (259, 3, [8]), (262, 3, [1]), (277, 3, [1]), (317, 3, [3]), (339, 3, [3])]
+_ZSTD_8BIT = [(258, 3, [8] * 3), (259, 3, [50000]), (262, 3, [2]), (277, 3, [3])]
+_FLOAT64 = [(258, 3, [64]), (259, 3, [5]), (262, 3, [1]), (277, 3, [1]), (339, 3, [3])]
+_JPEG_4BAND = [(258, 3, [8] * 4), (259, 3, [7]), (262, 3, [2]), (277, 3, [4])]
+
+
+@pytest.mark.parametrize("big", [False, True])
+@pytest.mark.parametrize("order", ["<", ">"])
+def test_parse_geotiff_header_nrgb_16bit(big, order):
+    info = api.parse_geotiff_header(_tiff_header(_NRGB_16BIT, big=big, order=order))
+    assert info == {"bits": 16, "samples": 4, "photometric": 1, "extra_samples": [0, 0, 0],
+                    "compression": 5, "sample_format": 1, "predictor": 1, "planar": 1}
+
+
+@pytest.mark.parametrize("entries, expected", [
+    (_NRGB_16BIT, True),        # 16 bit, LZW
+    (_RGBN_8BIT, True),         # Deflate + Prädiktor 2
+    (_DOP_JPEG, True),          # JPEG YCbCr
+    (_HILLSHADE_JPEG, True),    # JPEG einbandig
+    (_DSM_FLOAT, True),         # Gleitkomma → Höhenfarben
+    (_DIFF_FLOAT_PRED3, True),  # Gleitkomma-Prädiktor
+    (_ZSTD_8BIT, False),        # Kompression nicht unterstützt → map.geo.admin.ch
+    (_FLOAT64, False),          # 64-bit-Gleitkomma nicht unterstützt
+    (_JPEG_4BAND, False),       # JPEG nur mit 1 oder 3 Bändern
+])
+def test_raster_viewer_supports(entries, expected):
+    info = api.parse_geotiff_header(_tiff_header(entries, big=True))
+    assert api.raster_viewer_supports(info) is expected
+
+
+def test_parse_geotiff_header_rejects_non_tiff():
+    with pytest.raises(ValueError):
+        api.parse_geotiff_header(b"LASF" + b"\0" * 100)
+
+
+def test_parse_geotiff_header_truncated():
+    data = _tiff_header(_NRGB_16BIT, big=True)
+    with pytest.raises(ValueError):
+        api.parse_geotiff_header(data[:40])
+
+
+# ─── GUI: Farbe von "GUI Viewer öffnen" nach Auswahl ─────────────────────────
+
+class _ViewerBtnAppStub:
+    _VIEWER_WIN_BTN_LABEL = gui.StacMonitorApp._VIEWER_WIN_BTN_LABEL
+    _VIEWER_DESELECT_BTN_LABEL = gui.StacMonitorApp._VIEWER_DESELECT_BTN_LABEL
+    _refresh_viewer_btn = gui.StacMonitorApp._refresh_viewer_btn
+    _on_viewer_win_btn = gui.StacMonitorApp._on_viewer_win_btn
+    _checked_asset_nodes = gui.StacMonitorApp._checked_asset_nodes
+
+    def __init__(self, n_checked, n_unchecked=2):
+        self._nodes = {"item::i": {"kind": "item"}}
+        self._checked = {}
+        for k in range(n_checked + n_unchecked):
+            nid = f"asset::i::a{k}"
+            self._nodes[nid] = {"kind": "asset"}
+            self._checked[nid] = k < n_checked
+        self._viewer_win_btn = _BtnStub()
+
+    def _is_checked(self, nid):
+        return self._checked.get(nid, False)
+
+    # Aufrufe der beiden Zielaktionen protokollieren statt ausführen
+    def _deselect_all(self, spinner_btn=None):
+        self.called = ("deselect", spinner_btn)
+
+    def _open_viewer_window(self):
+        self.called = ("open", None)
+
+
+@pytest.mark.parametrize("n, style, text", [
+    (0, "TButton", "GUI Viewer öffnen"),               # nichts gewählt: Standard-Grau
+    (1, "Green.TButton", "GUI Viewer öffnen"),         # genau ein Asset: grün
+    (3, "Amber.TButton",                               # mehrere: amber, Abwahl
+     "Viewer: nur 1 Asset – abwählen"),
+])
+def test_viewer_btn_style_by_selection(n, style, text):
+    app = _ViewerBtnAppStub(n)
+    app._refresh_viewer_btn()
+    assert app._viewer_win_btn.kw["style"] == style
+    assert app._viewer_win_btn.kw["text"] == text
+
+
+@pytest.mark.parametrize("n, action", [
+    (0, "open"),        # _open_viewer_window meldet selbst "Auswahl erforderlich"
+    (1, "open"),
+    (2, "deselect"),
+])
+def test_viewer_btn_click_dispatch(n, action):
+    app = _ViewerBtnAppStub(n)
+    app._on_viewer_win_btn()
+    assert app.called[0] == action
+    if action == "deselect":
+        # Spinner auf dem geklickten Button, nicht auf "Alles abwählen"
+        assert app.called[1] is app._viewer_win_btn

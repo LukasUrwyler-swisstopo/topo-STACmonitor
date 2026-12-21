@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="de" class="theme-pending">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Raster</title>
+<link rel="stylesheet" href="viewer.css">
+<script>
+  // Rückfallebene, falls raster-main.js nicht startet: Bedienelemente trotzdem zeigen
+  setTimeout(() => document.documentElement.classList.remove("theme-pending"), 1500);
+</script>
+<script type="module" src="js/raster-main.js"></script>
+</head>
+<body>
+<canvas id="view"></canvas>
+
+<div id="panel" class="panel">
+  <div id="title">Raster</div>
+  <div id="meta"></div>
+  <button id="home" title="Ganzes Asset anzeigen">⌂ Zoom to Asset</button>
+  <div class="row" id="modeRow" hidden>Darstellung
+    <div class="toggle" id="modeToggle">
+      <button id="modeRgb" title="Echtfarben: Rot, Grün, Blau">RGB</button>
+      <button id="modeNrg">NRG</button>
+    </div>
+    <span id="modeFixed" hidden></span>
+  </div>
+  <div id="legend" class="legend"></div>
+  <div class="help">
+    Ziehen: verschieben · Mausrad: zoomen<br>
+    Doppelklick: heranzoomen
+  </div>
+</div>
+
+<div id="statusbar" class="panel"><span id="stats"></span></div>
+<div id="coords" class="panel"></div>
+<div id="message" class="panel" hidden></div>
+</body>
+</html>

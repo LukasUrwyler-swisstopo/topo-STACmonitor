@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import re
+import struct
 import time
 import requests
 import urllib3
@@ -100,6 +101,14 @@ def is_cog_asset(href: str) -> bool:
     """Prüft, ob ein Asset-Href als COG-Layer im map.geo.admin.ch-Kartenviewer
     darstellbar ist (aktuell nur GeoTIFF/.tif/.tiff)."""
     return href.lower().endswith(_COG_EXTENSIONS)
+
+
+def is_copc_asset(href: str) -> bool:
+    """Prüft, ob ein Asset-Href eine Cloud-Optimized-Point-Cloud (.copc.laz)
+    ist. Gewöhnliche .laz-Dateien zählen nicht dazu: Nur COPC hat den
+    Oktree-Index, über den der Punktwolken-Viewer per HTTP-Range-Request
+    gezielt einzelne Detailstufen nachlädt."""
+    return (href or "").lower().endswith(".copc.laz")
 
 
 # EBO/EBN-Fotos (Einzelbild-Oblique/-Nadir) liegen als .jpg vor und sind selbst
@@ -401,6 +410,109 @@ def check_asset_info(href: str) -> Dict:
     except Exception:
         result["status"] = -3
     return result
+
+
+def open_asset_stream(href: str, byte_range: Optional[str] = None,
+                      method: str = "get") -> requests.Response:
+    """Öffnet ein Asset als Stream, optional mit HTTP-Range-Header (z.B.
+    "bytes=0-65535"), über die gemeinsame Session inkl. Proxy-Fallback.
+    Grundlage des lokalen Viewer-Servers (viewer/server.py), der die
+    Range-Requests des Punktwolken-Viewers hierüber weiterreicht.
+    Der Aufrufer muss die Response schliessen."""
+    headers = {"Range": byte_range} if byte_range else {}
+    return _request(method, href, headers=headers, verify=False,
+                    timeout=(10, 120), allow_redirects=True, stream=True)
+
+
+# TIFF-Feldtypen (TIFF 6.0 / BigTIFF): Bytes je Wert und struct-Format der
+# ganzzahligen Typen, die für die Bildstruktur-Tags vorkommen
+_TIFF_TYPE_SIZE = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8,
+                   11: 4, 12: 8, 16: 8, 17: 8, 18: 8}
+_TIFF_INT_FMT = {1: "B", 3: "H", 4: "I", 16: "Q"}
+# BitsPerSample, Compression, Photometric, SamplesPerPixel, PlanarConfig,
+# Predictor, ExtraSamples, SampleFormat
+_TIFF_STRUCTURE_TAGS = (258, 259, 262, 277, 284, 317, 338, 339)
+
+
+def parse_geotiff_header(data: bytes) -> Dict:
+    """Bildstruktur des ersten IFD einer TIFF/BigTIFF aus deren ersten Bytes:
+    {"bits", "samples", "photometric", "extra_samples", "compression",
+    "sample_format", "predictor", "planar"}. ValueError, falls
+    keine TIFF-Datei oder der IFD nicht in ``data`` liegt (bei COGs steht er
+    gemäss Spezifikation am Dateianfang)."""
+    order = {b"II": "<", b"MM": ">"}.get(bytes(data[:2]))
+    if order is None:
+        raise ValueError("Keine TIFF-Datei")
+    try:
+        magic = struct.unpack_from(order + "H", data, 2)[0]
+        if magic not in (42, 43):
+            raise ValueError(f"Keine TIFF-Datei (Kennung {magic})")
+        big = magic == 43
+        off_fmt = order + ("Q" if big else "I")
+        ifd = struct.unpack_from(off_fmt, data, 8 if big else 4)[0]
+        count = struct.unpack_from(order + ("Q" if big else "H"), data, ifd)[0]
+        pos = ifd + (8 if big else 2)
+        tags: Dict[int, tuple] = {}
+        for _ in range(count):
+            tag, typ = struct.unpack_from(order + "HH", data, pos)
+            n = struct.unpack_from(off_fmt, data, pos + 4)[0]
+            value_pos = pos + (12 if big else 8)
+            if tag in _TIFF_STRUCTURE_TAGS and typ in _TIFF_INT_FMT:
+                if _TIFF_TYPE_SIZE[typ] * n > (8 if big else 4):
+                    value_pos = struct.unpack_from(off_fmt, data, value_pos)[0]
+                tags[tag] = struct.unpack_from(order + _TIFF_INT_FMT[typ] * n, data, value_pos)
+            pos += 20 if big else 12
+    except struct.error as exc:
+        raise ValueError(f"TIFF-Header unvollständig ({exc})") from exc
+    return {
+        "bits": max(tags.get(258, (1,))),
+        "samples": tags.get(277, (1,))[0],
+        "photometric": tags.get(262, (1,))[0],
+        "extra_samples": list(tags.get(338, ())),
+        "compression": tags.get(259, (1,))[0],
+        "sample_format": tags.get(339, (1,))[0],
+        "predictor": tags.get(317, (1,))[0],
+        "planar": tags.get(284, (1,))[0],
+    }
+
+
+def probe_geotiff(href: str, probe_bytes: int = 65536) -> Dict:
+    """Liest per Range-Request den Header einer (Cloud-Optimized) GeoTIFF und
+    liefert ihre Bildstruktur (siehe parse_geotiff_header)."""
+    resp = open_asset_stream(href, f"bytes=0-{probe_bytes - 1}")
+    try:
+        if resp.status_code not in (200, 206):
+            raise ValueError(f"HTTP {resp.status_code}")
+        # Auch bei 200 (Range ignoriert) nur den Anfang lesen, nie die ganze Datei
+        data = resp.raw.read(probe_bytes, decode_content=True)
+    finally:
+        resp.close()
+    return parse_geotiff_header(data)
+
+
+# Kompressionen, die der Raster-Viewer (viewer/static/js/cog-worker.js) liest:
+# keine, LZW, JPEG, Deflate (alt und neu)
+_RASTER_VIEWER_COMPRESSIONS = (1, 5, 7, 8, 32946)
+
+
+def raster_viewer_supports(info: Dict) -> bool:
+    """Ob der eigene Raster-Viewer die COG darstellen kann – dann öffnet
+    "GUI Viewer öffnen" sie dort (mit Landeskarte als Hintergrund), sonst wie
+    bisher in map.geo.admin.ch. Abgedeckt: 8/16 bit mit 1, 3 oder 4 Bändern
+    (Hillshade, DOP, NRGB, RGBN) und einbandige 32-bit-Gleitkomma-Raster
+    (DSM); JPEG nur 8 bit mit 1 oder 3 Bändern."""
+    compression = info.get("compression", 1)
+    if compression not in _RASTER_VIEWER_COMPRESSIONS or info.get("planar", 1) != 1:
+        return False
+    bits, samples = info["bits"], info["samples"]
+    if compression == 7 and (bits != 8 or samples not in (1, 3)):
+        return False
+    predictor = info.get("predictor", 1)
+    if info.get("sample_format", 1) == 3:
+        return bits == 32 and samples == 1 and predictor in (1, 3)
+    if info.get("sample_format", 1) != 1:
+        return False
+    return bits in (8, 16) and samples in (1, 3, 4) and predictor in (1, 2)
 
 
 _DOWNLOAD_READ_CHUNK = 16 * 1024 * 1024  # 16 MB Lesepuffer für Stream-Downloads

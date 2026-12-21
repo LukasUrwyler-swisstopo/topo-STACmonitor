@@ -37,7 +37,11 @@ abgekündigt – die Endpunkte stehen in `ENVIRONMENTS` in `api/stac_api.py`.
    - **Export Links**: **STAC-Browser**, **STAC-JSON** oder
      **Asset-Download** (bzw. **Asset-href-Links**) als Datei exportieren
    - **direkter Download**: **Download Assets** auf die eigene Festplatte
-7. **ASSET Viewer**: einzeln ausgewählte Assets (ausser 16bit und copc) direkt in map.geo.admin.ch anzeigen, wahlweise im Browser oder in einem angedockten Viewer-Fenster
+7. **ASSET Viewer**: ein ausgewähltes Asset im angedockten Fenster anzeigen –
+   GeoTIFFs im eigenen Raster-Viewer mit Landeskarte, COPC-Punktwolken
+   (`.copc.laz`) im eigenen 3D-Viewer, EBO/EBN-Tagesübersichten (KML) in
+   map.geo.admin.ch (siehe [Punktwolken-Viewer](#punktwolken-viewer-copc) und
+   [Raster-Viewer](#raster-viewer-geotiff))
 
 ## Funktionen
 
@@ -95,7 +99,125 @@ abgekündigt – die Endpunkte stehen in `ENVIRONMENTS` in `api/stac_api.py`.
 - Gruppe **ASSET Viewer** – ausgewählte GeoTIFFs bzw. Tagesübersichten
   direkt in map.geo.admin.ch anzeigen:
   - **Link auf Kartenviewer** – öffnet die Ansicht im Browser
-  - **GUI Viewer öffnen** – öffnet sie in einem angedockten Viewer-Fenster
+  - **GUI Viewer öffnen** – öffnet genau ein Asset in einem angedockten
+    Viewer-Fenster: GeoTIFFs im Raster-Viewer, COPC im Punktwolken-Viewer,
+    EBO/EBN-Fotos als Tagesübersicht in map.geo.admin.ch (siehe unten). Der
+    Button wird **grün**, sobald genau ein Asset gewählt ist. Sind es mehrere,
+    wird er **amber** zu „Viewer: nur 1 Asset – abwählen“; ein Klick
+    verwirft die Auswahl, danach ist er wieder „GUI Viewer öffnen“
+
+### Punktwolken-Viewer (COPC)
+
+3D-Viewer für Cloud-Optimized Point Clouds nach dem Vorbild von Potree, ohne
+Installation: läuft im angedockten Chrome/Edge-Fenster, die nötigen
+Bibliotheken liegen im Repo (`viewer/static/vendor`).
+
+- **Start**: Draufsicht auf die ganze Punktwolke, Norden oben
+- **Navigation**:
+  - **Linke Maustaste ziehen** – verschieben (der gegriffene Punkt bleibt
+    unter dem Zeiger)
+  - **Mausrad drehen** – zoomen zum Punkt unter dem Zeiger
+  - **Mausrad gedrückt ziehen** (oder rechte Maustaste, Shift+links) –
+    3D-Ansicht um den angeklickten Punkt drehen
+  - **Doppelklick** – an den Punkt heranfliegen
+  - **⌂ Zoom to COPC** – zurück zur Draufsicht auf die ganze Punktwolke
+  - **Klick auf den Nordpfeil** – einnorden: dreht die Ansicht um die
+    Bildmitte, bis Norden oben ist (Neigung und Zoom bleiben)
+- **Darstellung**: Höhe (Turbo-Farbskala über Min–Max aus dem LAS-Header),
+  Intensität (linear 0–65 535), Klassifikation (ASPRS-Klassen mit Legende),
+  RGB (nur Punktformat 7/8, z.B. KRY ab 2026 – dort Standard; als 16 bit
+  gemäss LAS 1.4). Ohne Korrekturen: Ausreisser stauchen die Höhenfarben,
+  nicht normierte Intensität/RGB erscheinen dunkel, Lücken zwischen den
+  Punkten bleiben sichtbar. Die Legende weist auf auffällige Werte hin (z.B.
+  „Intensität 0“, „RGB nur 8 bit gespeichert“)
+- **Ausdünnung**: keine, jeder 2./4./10./20. Punkt – zufällig und
+  gleichmässig über die Fläche, unabhängig von der Punktreihenfolge in der
+  Datei; betrifft nur die Darstellung
+- **Shadow (EDL)**: Schattierung per Eye-Dome-Lighting für die 3D-Wirkung
+  (beim Öffnen eingeschaltet)
+- Punktgrösse fest 1 Pixel; höchstens 8 Mio. Punkte gleichzeitig (ohne
+  GPU/Software-Rendering 2 Mio.) – feinere Stufen werden beim Heranzoomen
+  nachgeladen
+- Panel und 3D-Hintergrund folgen dem Dark/Hell-Modus der GUI, auch beim
+  Umschalten mit offenem Viewer
+- **Koordinaten** des Punktes unter dem Mauszeiger unten rechts (E/N/H in
+  LV95, sofern das WKT im Header LV95 ausweist); Koordinatensystem aus dem
+  LAS-Header oben im Panel
+
+Technik:
+
+- Es wird nie die ganze Datei geladen: Header, Oktree-Hierarchie und nur die
+  gerade sichtbaren Detailstufen kommen per HTTP-Range-Request (COPC 1.0).
+  Auch Punktwolken mit über 1 Mrd. Punkten / 13 GB sind nach wenigen Sekunden
+  in der Übersicht sichtbar
+- Ein lokaler HTTP-Server (`viewer/server.py`, nur Standardbibliothek,
+  ausschliesslich auf `127.0.0.1`, zufälliger Port) liefert die Viewer-Dateien
+  aus und reicht die Range-Requests über dieselbe Verbindungslogik wie der
+  restliche Monitor weiter (Firmenproxy mit Fallback auf Direktverbindung).
+  Er startet beim ersten Öffnen einer Punktwolke und endet mit der GUI
+- Dekomprimierung (LAZ) mit laz-perf als WebAssembly in Web Workern,
+  Darstellung mit three.js (WebGL 2)
+- Detailstufen-Auswahl und EDL nach dem Verfahren von Potree (Schütz 2016,
+  *Potree: Rendering Large Point Clouds in Web Browsers*, TU Wien)
+- Fehlersuche: im Viewer-Fenster F12 → Konsole, `window.viewer`
+
+### Raster-Viewer (GeoTIFF)
+
+Alle GeoTIFF-Assets der Collection öffnet **GUI Viewer öffnen** im eigenen
+Raster-Viewer, im gleichen Stil wie der Punktwolken-Viewer und mit der
+**Landeskarte von swisstopo** als Hintergrund. map.geo.admin.ch kann keine
+16-bit-COGs darstellen, nimmt bei 4-Band-COGs das vierte Band immer als Alpha
+(bei den RGBN-Mosaiken ist es NIR) und zeigt das DSM ohne Farbskala.
+
+| Asset | Darstellung | Panel |
+|---|---|---|
+| `nrgb-16bit` (16 bit, N R G B) | immer NRG (Falschfarben-Infrarot), linear 0–65 535 | ⌂ Zoom to COG |
+| `rgbn-mosaic` (8 bit, R G B N, ab 2026) | Umschalter **RGB \| NRG** | ⌂ Zoom to COG |
+| `rgb-mosaic`, `qdop-*` (8 bit, JPEG) | wie gespeichert | ⌂ Zoom to Asset |
+| `dsm-hillshade` (8 bit, JPEG) | Graustufen | ⌂ Zoom to Asset |
+| `dsm-raster` (32 bit Gleitkomma) | Höhenfarben (Turbo) über Min–Max der Höhen, unplausible Werte dunkelgrau, mit Legende | ⌂ Zoom to Asset |
+| `dsm-diff` (32 bit Gleitkomma) | blau–weiss–rot symmetrisch um 0, mit Legende | ⌂ Zoom to Asset |
+
+- **Navigation**: ziehen = verschieben, Mausrad = zoomen zum Mauszeiger,
+  Doppelklick = heranzoomen; **⌂ Zoom to COG/Asset** zurück zur Gesamtansicht
+- **Unten rechts**: Koordinaten (E/N bei EPSG:2056) und die Rohwerte unter dem
+  Mauszeiger (Bänder bzw. Höhe in m); stammen sie aus einer Übersicht, steht
+  deren Auflösung dabei
+- Transparenz über die interne Maske der COG bzw. den NoData-Wert
+- Hintergrund: WMTS `ch.swisstopo.pixelkarte-farbe` (LV95), direkt von
+  wmts.geo.admin.ch
+
+Welcher Viewer: Die GUI liest vor dem Öffnen den TIFF-Header (ein
+Range-Request). Kann der Raster-Viewer das Format nicht lesen (z.B. ZSTD oder
+64-bit-Gleitkomma), öffnet sich wie bisher map.geo.admin.ch.
+
+Bandzuordnung aus der Datei: GDAL-Metadatum `COLORINTERP` (16 bit: N R G B),
+sonst Photometric RGB/YCbCr (8 bit RGBN: R G B, Band 4 = NIR).
+
+**Darstellung ohne Korrekturen** – der Viewer zeigt die Daten so, wie sie
+auf STAC liegen, damit Fehler sichtbar sind:
+
+- 8 bit 1:1 (0–255), 16 bit linear über den vollen Bereich (0–65 535), ohne
+  Kontraststreckung – zu dunkle Daten erscheinen dunkel
+- Gleitkomma (DSM): Farbskala über Minimum–Maximum der Höhen in der
+  kleinsten Übersicht. Werte mit Betrag über 1 000 000 m können keine Höhen
+  sein: Sie werden nicht ausgeblendet, sondern **dunkelgrau** gezeichnet, und
+  die Legende nennt Anzahl und Wertebereich. Beispiel: Bei den meisten DSM ab
+  2016 wurde beim Rechnen der Übersichten NoData (−3.4e38) mitgemittelt – am
+  Datenrand entstehen Werte wie −2.6e38 oder +1.8e37, die nicht exakt NoData
+  sind. Beim Herauszoomen zeigt sich das als dunkelgrauer Saum; in
+  Originalauflösung verschwindet er, weil die Daten dort korrekt sind
+- Transparent ist nur, was die Datei als ungültig deklariert (interne Maske,
+  Alpha-Band, NoData). Falsch markierte Füllflächen bleiben sichtbar, z.B.
+  weisse Blöcke (N=R=G=65535, B=0, laut Maske gültig) bei kry 2013,
+  2018–2023 oder schwarze Rahmen ohne Maske/NoData bei kry 2024
+
+Technik: eigener COG-Leser ohne Zusatzbibliothek (TIFF/BigTIFF, Übersichten,
+Masken; LZW, Deflate über den eingebauten `DecompressionStream`, JPEG über
+den eingebauten JPEG-Decoder, Prädiktor 2 und 3; 8/16 bit und 32-bit-
+Gleitkomma) in Web Workern, Darstellung mit Canvas 2D (keine GPU nötig). Nur
+die sichtbaren Kacheln der passenden Übersichtsstufe werden geladen; die
+Pixelwerte stimmen mit GDAL überein.
 
 ### Weitere Funktionen
 
@@ -109,6 +231,8 @@ abgekündigt – die Endpunkte stehen in `ENVIRONMENTS` in `api/stac_api.py`.
 - Für das angedockte Viewer-Fenster: Google Chrome oder Microsoft Edge.
   Die Fenstersteuerung läuft über die Windows-API per `ctypes`
   (Standardbibliothek) – kein `pywin32`, keine Installation zur Laufzeit
+- Für den Punktwolken-Viewer zusätzlich WebGL 2 im Browser (Standard in
+  Chrome/Edge; auf VDIs ohne GPU läuft es über Software-Rendering langsamer)
 
 ## Einrichtung
 
@@ -133,4 +257,7 @@ anlegen. Verwendet wird der erste Eintrag mit `"enabled": true`:
 |---|---|
 | `GUI_STACmonitor.py` | GUI-Anwendung (Tkinter) |
 | `api/stac_api.py` | STAC-API-Hilfsfunktionen (inkl. Download) |
+| `viewer/server.py` | Lokaler HTTP-Server für die eigenen Viewer |
+| `viewer/static/` | Punktwolken-Viewer (`pointcloud.html`), Raster-Viewer (`raster.html`) und mitgelieferte Bibliotheken (`vendor/`, mit Lizenzen) |
 | `test/test_functions.py` | Unit-Tests (pytest) |
+| `test/test_viewer_server.py` | Unit-Tests des Viewer-Servers (pytest) |
