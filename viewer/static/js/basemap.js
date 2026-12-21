@@ -1,9 +1,11 @@
-// basemap.js – Landeskarte von swisstopo (ch.swisstopo.pixelkarte-farbe) als
-// Hintergrund des Raster-Viewers, direkt vom WMTS-Dienst wmts.geo.admin.ch.
+// basemap.js – Hintergrundkarte des Raster-Viewers von swisstopo, direkt vom
+// WMTS-Dienst wmts.geo.admin.ch: Landeskarte (Standard) oder – für
+// DSM-Differenzen – das multidirektionale Relief von swissSURFACE3D.
 //
-// Kachelraster LV95 (EPSG:2056) gemäss WMTS-Capabilities, TileMatrixSet
-// 2056_27: Ursprung oben links 2 420 000 / 1 350 000, 256 × 256 px, 28 Stufen
-// bis 0.25 m. Nutzung frei (OGD swisstopo), Quellenangabe "© swisstopo".
+// Kachelraster LV95 (EPSG:2056) gemäss WMTS-Capabilities: Ursprung oben links
+// 2 420 000 / 1 350 000, 256 × 256 px; TileMatrixSet 2056_27 (28 Stufen bis
+// 0.25 m) bzw. 2056_26 (27 Stufen bis 0.5 m). Nutzung frei (OGD swisstopo),
+// Quellenangabe "© swisstopo".
 
 const ORIGIN_X = 2420000;
 const ORIGIN_Y = 1350000;
@@ -14,15 +16,28 @@ const RESOLUTIONS = [
   4000, 3750, 3500, 3250, 3000, 2750, 2500, 2250, 2000, 1750, 1500, 1250, 1000, 750,
   650, 500, 250, 100, 50, 20, 10, 5, 2.5, 2, 1.5, 1, 0.5, 0.25,
 ];
-const URL_TEMPLATE = "https://wmts.geo.admin.ch/1.0.0/ch.swisstopo.pixelkarte-farbe/default/current/2056";
+const WMTS = "https://wmts.geo.admin.ch/1.0.0";
 const MAX_LOADS = 8;
 const MAX_TILES = 400;
 
-export const ATTRIBUTION = "Hintergrund: Landeskarte © swisstopo";
+// maxZoom: feinste Stufe des TileMatrixSet (Index in RESOLUTIONS)
+const LAYERS = {
+  landeskarte: {
+    id: "ch.swisstopo.pixelkarte-farbe", ext: "jpeg", maxZoom: 27,
+    attribution: "Hintergrund: Landeskarte © swisstopo",
+  },
+  swisssurface3d: {
+    id: "ch.swisstopo.swisssurface3d-reliefschattierung-multidirektional", ext: "png", maxZoom: 26,
+    attribution: "Hintergrund: swissSURFACE3D Relief © swisstopo",
+  },
+};
 
 export class Basemap {
-  /** onLoad: wird nach jeder geladenen Kachel aufgerufen (neu zeichnen). */
-  constructor(onLoad) {
+  /** onLoad: wird nach jeder geladenen Kachel aufgerufen (neu zeichnen).
+   *  layer: Schlüssel in LAYERS. */
+  constructor(onLoad, layer = "landeskarte") {
+    this.layer = LAYERS[layer] ?? LAYERS.landeskarte;
+    this.attribution = this.layer.attribution;
     this.onLoad = onLoad;
     this.tiles = new Map();
     this.loading = 0;
@@ -31,7 +46,7 @@ export class Basemap {
 
   /** Stufe, die nicht feiner als nötig ist (≤ 1.25 Kartenpixel je Gerätepixel). */
   _zoom(resDevice) {
-    for (let z = RESOLUTIONS.length - 1; z >= 0; z--) {
+    for (let z = this.layer.maxZoom; z >= 0; z--) {
       if (RESOLUTIONS[z] >= resDevice / 1.25) return z;
     }
     return 0;
@@ -110,7 +125,7 @@ export class Basemap {
       this.loading--;
       this.onLoad();
     };
-    img.src = `${URL_TEMPLATE}/${z}/${col}/${row}.jpeg`;
+    img.src = `${WMTS}/${this.layer.id}/default/current/2056/${z}/${col}/${row}.${this.layer.ext}`;
   }
 
   _evict() {

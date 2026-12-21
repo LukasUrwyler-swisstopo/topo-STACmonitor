@@ -42,6 +42,12 @@ input[type=checkbox] { accent-color: var(--accent); margin: 0; }
 .legend .cls { display: flex; align-items: center; gap: 6px; font-size: 12px; }
 .legend .cls i { width: 11px; height: 11px; border-radius: 2px; flex: none; }
 .legend .note { color: var(--fg-dim); font-size: 12px; font-style: italic; }
+/* Differenzmodell: Klassentabelle (Farbe Δ < 0 | Farbe Δ > 0 | Betrag) */
+.legend .classes { display: grid; grid-template-columns: 11px 11px 1fr; gap: 3px 6px; align-items: center;
+                   font-size: 12px; }
+.legend .classes i { width: 11px; height: 11px; border-radius: 2px; }
+.legend .classes .hd { color: var(--fg-dim); font-size: 11px; text-align: center; }
+.legend .classes .hd:last-child { text-align: left; }
 .help { color: var(--fg-dim); font-size: 11px; line-height: 1.5; opacity: 0.8; }
 #statusbar { left: 10px; bottom: 10px; font-size: 12px; color: var(--fg-dim); }
 #coords { right: 10px; bottom: 10px; font: 12px/1.4 Consolas, monospace; }

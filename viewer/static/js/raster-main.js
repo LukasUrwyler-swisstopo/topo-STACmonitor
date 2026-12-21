@@ -1,9 +1,11 @@
 // raster-main.js – Raster-Viewer für die GeoTIFF-Assets (Einstieg von raster.html)
-// mit der Landeskarte von swisstopo als Hintergrund.
+// mit der Landeskarte von swisstopo als Hintergrund (Differenzmodelle:
+// Relief swissSURFACE3D).
 //
 // Grundsatz: Die Daten werden so dargestellt, wie sie in der Datei stehen –
 // ohne Kontraststreckung und ohne Korrekturen. Transparent ist nur, was die
-// Datei selbst als ungültig deklariert (interne Maske, Alpha-Band, NoData).
+// Datei selbst als ungültig deklariert (interne Maske, Alpha-Band, NoData) –
+// einzige Ausnahme: die abschaltbare ±1-m-Schwelle bei Differenzmodellen.
 // Zu dunkle Bilder oder falsch markierte Füllflächen sind so sichtbar.
 //
 //   8 bit                Werte 1:1 (0–255)
@@ -13,8 +15,10 @@
 //   8 bit RGB / NRG      wie gespeichert (DOP, qdop)
 //   1 Band 8/16 bit      Graustufen (Hillshade)
 //   1 Band Gleitkomma    Höhenfarben über Minimum–Maximum der Daten (DSM);
-//                        Differenzmodelle (Asset "…-diff") blau–weiss–rot
-//                        symmetrisch um 0; unplausible Werte (Betrag > 10⁶ m)
+//                        Differenzmodelle (Asset "…-diff") in festen Klassen
+//                        (1–2–5–10–20–50–100 m, blau negativ, rot positiv),
+//                        |Δ| ≤ 1 m standardmässig transparent (Schalter im
+//                        Panel); unplausible Werte (Betrag > 10⁶ m)
 //                        dunkelgrau statt in der Farbskala
 //
 // URL-Parameter: src   = Pfad/URL der GeoTIFF (Range-Requests nötig)
@@ -24,13 +28,13 @@
 // Ablauf: Header lesen (tiff.js) → kleinste Übersicht laden (bei Gleitkomma
 // daraus Minimum–Maximum für die Farbskala) → je Zoomstufe die passende Übersicht kachelweise
 // nachladen (cog-worker.js) → in Bildfarben umrechnen und mit Canvas 2D über
-// der Landeskarte (basemap.js) zeichnen.
+// der Hintergrundkarte (basemap.js) zeichnen.
 
 import {
   $, fmtNumber, showMessage, hideMessage, startThemeSync, onThemeChange, WorkerPool, turboAt, GRADIENT_CSS,
 } from "./common.js";
 import { openCog, loadTileIndex, COMPRESSION_NAMES } from "./tiff.js";
-import { Basemap, ATTRIBUTION } from "./basemap.js";
+import { Basemap } from "./basemap.js";
 
 const CACHE_BYTES = 320 * 1024 * 1024;   // Kachel-Zwischenspeicher (Rohdaten + Bild)
 const MAX_REQUESTS = 6;
@@ -44,21 +48,28 @@ const EXPONENT_FROM = 1e6;                 // grössere Beträge in Exponentials
 // Farbskala (sonst fiele das ganze DSM in eine einzige Farbe).
 const IMPLAUSIBLE_ABS = 1e6;
 const IMPLAUSIBLE_RGB = [35, 35, 35];       // Dunkelgrau (fast schwarz), neutral ohne Farbton
+// Differenzmodelle: Beträge bis zu dieser Schwelle (m) gelten als "keine
+// Änderung" und werden transparent – nur Darstellung, Werte bleiben abfragbar
+const DIFF_HIDE_ABS = 1;
 const BACKGROUND = { dark: ["#1b2436", "#07090f"], light: ["#fafafa", "#d9dadc"] };
 
-// Blau–weiss–rot für Differenzen (ColorBrewer "RdBu", umgekehrt)
-const DIVERGING = [
-  [33, 102, 172], [103, 169, 207], [209, 229, 240], [247, 247, 247],
-  [253, 219, 199], [239, 138, 98], [178, 24, 43],
-];
-const DIVERGING_CSS = `linear-gradient(to right, ${DIVERGING
-  .map((c, i) => `rgb(${c.join(",")}) ${((i / (DIVERGING.length - 1)) * 100).toFixed(1)}%`).join(", ")})`;
+// Differenzmodelle: feste Klassen nach |Δ| in m (untere Grenzen, Klasse = (b, nächste b]),
+// unabhängig von den Daten. Eine lineare Skala über Min–Max (z.B. ±232 m)
+// liesse alle Änderungen bis ~20 m fast weiss erscheinen.
+const DIFF_BREAKS = [DIFF_HIDE_ABS, 2, 5, 10, 20, 50, 100];
+// ColorBrewer "Blues"/"Reds" (9 Stufen, die zwei hellsten weggelassen, damit
+// auch die kleinste Klasse über der Hintergrundkarte nicht weiss wirkt)
+const DIFF_NEG = [[198, 219, 239], [158, 202, 225], [107, 174, 214], [66, 146, 198],
+  [33, 113, 181], [8, 81, 156], [8, 48, 107]];
+const DIFF_POS = [[252, 187, 161], [252, 146, 114], [251, 106, 74], [239, 59, 44],
+  [203, 24, 29], [165, 15, 21], [103, 0, 13]];
+const DIFF_NEUTRAL = [247, 247, 247];   // |Δ| ≤ Schwelle, wenn nicht ausgeblendet
 
-function divergingAt(i) {
-  const t = (i / 255) * (DIVERGING.length - 1);
-  const k = Math.min(Math.floor(t), DIVERGING.length - 2);
-  const f = t - k;
-  return DIVERGING[k].map((v, j) => Math.round(v + (DIVERGING[k + 1][j] - v) * f));
+/** Klassenfarbe einer Differenz v (a = |v|). */
+function diffColor(v, a) {
+  let k = 0;
+  while (k < DIFF_BREAKS.length && a > DIFF_BREAKS[k]) k++;
+  return k === 0 ? DIFF_NEUTRAL : (v < 0 ? DIFF_NEG : DIFF_POS)[k - 1];
 }
 
 const ROLE_NAMES = { R: "R", G: "G", B: "B", N: "NIR", A: "Alpha", Gray: "Wert" };
@@ -98,6 +109,7 @@ async function main() {
   // Differenzmodell nach Produkttyp (Asset-Name), nicht nach den Werten –
   // sonst würde eine Verunreinigung im DSM die Art der Farbskala umschalten
   const diverging = kind === "value" && /(^|[-_])diff([-_.]|$)/i.test(title);
+  let hideSmall = diverging;   // |Δ| ≤ DIFF_HIDE_ABS ausblenden (Schalter im Panel)
 
   // Transparenz: interne Maske, sonst Alpha-Band, sonst NoData-Wert
   const alphaBand = roleIndex("A");
@@ -119,7 +131,9 @@ async function main() {
     drawPending = true;
     requestAnimationFrame(() => { drawPending = false; draw(); });
   }
-  const basemap = new Basemap(requestDraw);
+  // Differenzmodelle über dem Relief (swissSURFACE3D): neutral grau, die
+  // Klassenfarben bleiben lesbar; sonst Landeskarte
+  const basemap = new Basemap(requestDraw, diverging ? "swisssurface3d" : "landeskarte");
 
   function fitView() {
     const w = canvas.clientWidth || window.innerWidth;
@@ -227,7 +241,8 @@ async function main() {
   // ── Wertebereiche und Farbtabellen ────────────────────────────────────────
   let ranges = null;     // je Band [lo, hi]
   let luts = null;       // Ganzzahl-Bänder: Wert → 0–255
-  let ramp = null;       // Gleitkomma: 256 Farben (Turbo oder blau–weiss–rot)
+  let ramp = null;       // Gleitkomma (DSM): 256 Turbo-Farben
+  let extent = null;     // Gleitkomma: [Minimum, Maximum] der kleinsten Übersicht
   let implausible = { count: 0, min: Infinity, max: -Infinity };   // in der kleinsten Übersicht
 
   /** Minimum–Maximum aller gültigen Werte der kleinsten Übersicht – ohne
@@ -247,6 +262,7 @@ async function main() {
       if (v > hi) hi = v;
     }
     if (lo > hi) return [0, 1];
+    extent = [lo, hi];
     if (diverging) {
       const m = Math.max(-lo, hi);
       [lo, hi] = [-m, m];
@@ -258,7 +274,7 @@ async function main() {
     if (cog.float) {
       ranges = [floatRange()];
       ramp = new Uint8Array(256 * 3);
-      for (let i = 0; i < 256; i++) ramp.set(diverging ? divergingAt(i) : turboAt(i), i * 3);
+      for (let i = 0; i < 256; i++) ramp.set(turboAt(i), i * 3);
     } else {
       // Linear über den vollen Wertebereich des Datentyps, für alle Bänder gleich
       ranges = Array.from({ length: cog.samples }, () => [0, maxValue]);
@@ -287,12 +303,20 @@ async function main() {
         let o = y * w * 4;
         for (let x = 0; x < w; x++, src++, o += 4) {
           if (!isValid(tile, src, src)) continue;   // bleibt transparent (Alpha 0)
+          const v = s[src];
+          const a = Math.abs(v);
+          if (hideSmall && a <= DIFF_HIDE_ABS) continue;   // "keine Änderung"
           out[o + 3] = 255;
-          if (Math.abs(s[src]) > IMPLAUSIBLE_ABS) {
+          if (a > IMPLAUSIBLE_ABS) {
             [out[o], out[o + 1], out[o + 2]] = IMPLAUSIBLE_RGB;
             continue;
           }
-          const i = Math.max(0, Math.min(255, Math.round((s[src] - lo) * k))) * 3;
+          if (diverging) {
+            const c = diffColor(v, a);
+            out[o] = c[0]; out[o + 1] = c[1]; out[o + 2] = c[2];
+            continue;
+          }
+          const i = Math.max(0, Math.min(255, Math.round((v - lo) * k))) * 3;
           out[o] = ramp[i]; out[o + 1] = ramp[i + 1]; out[o + 2] = ramp[i + 2];
         }
       }
@@ -464,7 +488,7 @@ async function main() {
     if (requests) parts.push(`lade ${requests} Kachel${requests === 1 ? "" : "n"} …`);
     const failed = [...tiles.values()].filter((t) => t.state === "error").length;
     if (failed) parts.push(`⚠ ${failed} Kachel${failed === 1 ? "" : "n"} nicht ladbar, neuer Versuch folgt`);
-    parts.push(ATTRIBUTION);
+    parts.push(basemap.attribution);
     const stats = $("stats");
     stats.textContent = parts.join(" · ");
     stats.title = failed ? `Letzter Fehler: ${lastError}` : "";
@@ -611,6 +635,20 @@ async function main() {
     $("modeFixed").title = "Falschfarben-Infrarot: NIR → Rot, Rot → Grün, Grün → Blau";
   }
 
+  if (diverging) {
+    // Differenzmodell: kleine Änderungen ein-/ausblenden (Werte bleiben abfragbar)
+    $("diffRow").hidden = false;
+    $("diffLabel").textContent = `|Δ| ≤ ${fmtNumber(DIFF_HIDE_ABS, 0)} m ausblenden`;
+    const box = $("hideSmall");
+    box.checked = hideSmall;
+    box.addEventListener("change", () => {
+      hideSmall = box.checked;
+      paintVersion++;
+      if (ranges) updateLegend();   // vor dem Laden der Übersicht noch keine Legende
+      requestDraw();
+    });
+  }
+
   const crs = cog.epsg ? `EPSG:${cog.epsg}${cog.crsName ? ` · ${cog.crsName}` : ""}`
     : "Koordinatensystem: in der Datei nicht angegeben";
   const bands = kind === "value" ? "Gleitkomma 32 bit"
@@ -624,11 +662,25 @@ async function main() {
 
   function updateLegend() {
     if (kind !== "value") return;
-    const [lo, hi] = ranges[0];
-    const sign = (v) => (diverging && v > 0 ? "+" : "");
-    let html = `<div class="bar" style="background:${diverging ? DIVERGING_CSS : GRADIENT_CSS}"></div>
-      <div class="ticks"><span>${sign(lo)}${fmtValue(lo, diverging ? 2 : 0)} m</span>
-      <span>${sign(hi)}${fmtValue(hi, diverging ? 2 : 0)} m</span></div>`;
+    let html;
+    if (diverging) {
+      // Klassentabelle: Spalten Δ < 0 | Δ > 0 | Betrag
+      const sw = (c, outline) => `<i style="background:rgb(${c.join(",")})${
+        outline ? "; outline:1px solid var(--fg-dim)" : ""}"></i>`;
+      const rows = DIFF_BREAKS.map((b, k) => `${sw(DIFF_NEG[k])}${sw(DIFF_POS[k])}<span>${
+        k < DIFF_BREAKS.length - 1 ? `${b} – ${DIFF_BREAKS[k + 1]}` : `&gt; ${b}`} m</span>`);
+      const small = hideSmall
+        ? `<span></span><span></span><span>≤ ${DIFF_HIDE_ABS} m transparent</span>`
+        : `${sw(DIFF_NEUTRAL, true)}${sw(DIFF_NEUTRAL, true)}<span>≤ ${DIFF_HIDE_ABS} m</span>`;
+      const signed = (v) => `${v > 0 ? "+" : ""}${fmtValue(v, 2)}`;
+      html = `<div class="classes"><span class="hd">−</span><span class="hd">+</span><span class="hd">|Δ|</span>
+        ${small}${rows.join("")}</div>`;
+      if (extent) html += `<div class="note">Daten: ${signed(extent[0])} … ${signed(extent[1])} m (Übersicht)</div>`;
+    } else {
+      const [lo, hi] = ranges[0];
+      html = `<div class="bar" style="background:${GRADIENT_CSS}"></div>
+        <div class="ticks"><span>${fmtValue(lo, 0)} m</span><span>${fmtValue(hi, 0)} m</span></div>`;
+    }
     if (implausible.count) {
       const [r, g, b] = IMPLAUSIBLE_RGB;
       html += `<div class="cls"><i style="background:rgb(${r},${g},${b}); outline:1px solid var(--fg-dim)"></i>unplausible Werte
@@ -641,7 +693,7 @@ async function main() {
   }
 
   // ── Start: kleinste Übersicht vollständig laden → Wertebereiche → Ansicht ─
-  requestDraw();   // Landeskarte schon während des Ladens
+  requestDraw();   // Hintergrundkarte schon während des Ladens
   showMessage("Lade Übersicht …");
   const L = levels[coarsest];
   const firstTiles = [];

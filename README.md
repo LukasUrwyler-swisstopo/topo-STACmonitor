@@ -165,7 +165,8 @@ Technik:
 
 Alle GeoTIFF-Assets der Collection öffnet **GUI Viewer öffnen** im eigenen
 Raster-Viewer, im gleichen Stil wie der Punktwolken-Viewer und mit der
-**Landeskarte von swisstopo** als Hintergrund. map.geo.admin.ch kann keine
+**Landeskarte von swisstopo** als Hintergrund (bei `dsm-diff`: Relief
+**swissSURFACE3D**). map.geo.admin.ch kann keine
 16-bit-COGs darstellen, nimmt bei 4-Band-COGs das vierte Band immer als Alpha
 (bei den RGBN-Mosaiken ist es NIR) und zeigt das DSM ohne Farbskala.
 
@@ -176,7 +177,7 @@ Raster-Viewer, im gleichen Stil wie der Punktwolken-Viewer und mit der
 | `rgb-mosaic`, `qdop-*` (8 bit, JPEG) | wie gespeichert | ⌂ Zoom to Asset |
 | `dsm-hillshade` (8 bit, JPEG) | Graustufen | ⌂ Zoom to Asset |
 | `dsm-raster` (32 bit Gleitkomma) | Höhenfarben (Turbo) über Min–Max der Höhen, unplausible Werte dunkelgrau, mit Legende | ⌂ Zoom to Asset |
-| `dsm-diff` (32 bit Gleitkomma) | blau–weiss–rot symmetrisch um 0, mit Legende | ⌂ Zoom to Asset |
+| `dsm-diff` (32 bit Gleitkomma) | feste Klassen 1–2–5–10–20–50–100 m (blau negativ, rot positiv), \|Δ\| ≤ 1 m transparent (abschaltbar), über swissSURFACE3D-Relief, mit Legende | ⌂ Zoom to Asset |
 
 - **Navigation**: ziehen = verschieben, Mausrad = zoomen zum Mauszeiger,
   Doppelklick = heranzoomen; **⌂ Zoom to COG/Asset** zurück zur Gesamtansicht
