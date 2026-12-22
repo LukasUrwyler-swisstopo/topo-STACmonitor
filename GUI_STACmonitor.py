@@ -11,11 +11,13 @@ in einer Baumansicht. Funktionen:
   - Angedockter Viewer: COPC-Punktwolken im eigenen 3D-Viewer, GeoTIFFs im
     eigenen Raster-Viewer mit Landeskarte (viewer/, lokaler Server), KML der
     EBO/EBN-Tagesübersichten in map.geo.admin.ch
+  - Räumlicher Filter: Rechteck (Extent) auf der Landeskarte erfassen
 
 Kein Login nötig (STAC-API für Lesezugriffe öffentlich).
 Proxy:       proxys/proxy_config.json (optional, sonst proxy-bvcol.admin.ch:8080)
 """
 
+import base64
 import ctypes
 import json
 import os
@@ -29,7 +31,7 @@ import webbrowser
 from datetime import datetime
 from email.utils import parsedate
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 import tkinter as tk
@@ -44,6 +46,7 @@ from api.stac_api import (
     build_stac_item, is_cog_asset, is_copc_asset, is_ebo_ebn_asset, ebo_ebn_kml_item_id,
     is_thumbnail_asset, map_viewer_url, embed_viewer_url, union_bbox,
     open_asset_stream, probe_geotiff, raster_viewer_supports,
+    SWISS_EXTENT_LV95, fetch_basemap_png, item_intersects_extent,
 )
 from viewer.server import ViewerServer
 
@@ -279,6 +282,45 @@ def _status_label(sc: Optional[int]) -> Tuple[str, str]:
     return "✗  err", "asset_warn"
 
 
+def _status_sort_key(sc: Optional[int]) -> Optional[Tuple[int, int]]:
+    """Sortierschlüssel für den Prüfstatus: OK < Timeout/Fehler < HTTP-Fehler,
+    damit 'absteigend' die problematischen Assets zuoberst zeigt. None
+    (ungeprüft) bleibt None und landet beim Sortieren am Ende."""
+    if sc is None:
+        return None
+    if sc in (200, -4):
+        return (0, sc)
+    return (2, sc) if sc > 0 else (1, sc)
+
+
+def _lm_sort_key(lm_str: Optional[str]) -> Optional[Tuple[int, ...]]:
+    """Last-Modified-Header (HTTP-Datum, immer GMT) als vergleichbares Tupel
+    (J, M, T, h, m, s) – genauer als die angezeigte Spalte (nur Datum)."""
+    if not lm_str:
+        return None
+    try:
+        t = parsedate(lm_str)
+    except Exception:
+        t = None
+    return tuple(t[:6]) if t else None
+
+
+_YEAR_FILTER_RE = re.compile(r"^\s*(\d{4})\s*(?:[-–]\s*(\d{4})\s*)?$")
+
+
+def _parse_year_filter(text: str) -> Optional[Tuple[int, int]]:
+    """Jahr-Filter als (von, bis), beide Grenzen inklusive. Erlaubt ist ein
+    Jahr ('2025') oder ein Zeitraum in beliebiger Reihenfolge ('2021-2025',
+    '2025-2021', auch mit Leerzeichen oder Gedankenstrich). None = ungültig,
+    z.B. noch unvollständig getippt ('202', '2025-')."""
+    m = _YEAR_FILTER_RE.match(text)
+    if not m:
+        return None
+    a = int(m.group(1))
+    b = int(m.group(2)) if m.group(2) else a
+    return (min(a, b), max(a, b))
+
+
 # ─── Item-JSON Popup ──────────────────────────────────────────────────────────
 
 class ItemJsonDialog(tk.Toplevel):
@@ -371,13 +413,333 @@ class ExportPreviewDialog(tk.Toplevel):
         self.grab_set()
 
 
+# ─── Extent-Auswahl auf der Landeskarte ──────────────────────────────────────
+
+def _fmt_lv95(v: float) -> str:
+    """LV95-Koordinate mit Schweizer Tausendertrennzeichen, z.B. 2'645'000."""
+    return "{:,.0f}".format(v).replace(",", "'")
+
+
+def _fmt_extent(extent: Tuple[float, float, float, float]) -> str:
+    e0, n0, e1, n1 = extent
+    return (f"E {_fmt_lv95(e0)} – {_fmt_lv95(e1)}   N {_fmt_lv95(n0)} – {_fmt_lv95(n1)}"
+            f"   ({(e1 - e0) / 1000:.1f} × {(n1 - n0) / 1000:.1f} km)")
+
+
+class ExtentDialog(tk.Toplevel):
+    """Popup mit der Landeskarte (WMS, LV95) zum Erfassen eines Rechtecks als
+    räumlicher Filter. Navigation: Mausrad = Zoom zum Mauszeiger, linke
+    Maustaste ziehen = verschieben. Im Modus 'Extent erfassen' zieht die
+    linke Maustaste stattdessen das Rechteck auf, 'Extent aufheben' löscht
+    es wieder. 'Suche ITEMs via Extent' übergibt (E_min, N_min, E_max, N_max)
+    an on_search und schliesst."""
+
+    _NO_EXTENT_TEXT = "Noch kein Extent – «Extent erfassen» wählen und auf der Karte aufziehen"
+
+    _ZOOM_STEP = 2.0                  # Faktor 2: ganzzahlige Vorschau möglich
+    _RES_MIN, _RES_MAX = 0.5, 2000.0  # Auflösung in m/Pixel
+    _FETCH_DELAY_MS = 300             # Karte erst nach kurzer Ruhe nachladen
+    _MIN_RECT_PX = 5                  # kleiner = versehentlicher Klick
+    _RECT_COLOR = "#e53935"
+
+    def __init__(self, parent, dark: bool, on_search):
+        super().__init__(parent)
+        T = DARK if dark else LIGHT
+        self._T = T
+        self._on_search = on_search
+        self.title("Area Extent wählen  —  Landeskarte swisstopo (LV95)")
+        self.configure(bg=T["panel"])
+        self.geometry("960x700")
+        self.minsize(640, 480)
+
+        # Kartenansicht: Mittelpunkt (E, N) in LV95 und Auflösung in m/Pixel.
+        # Die Auflösung wird beim ersten <Configure> auf "ganze Schweiz" gesetzt.
+        sw = SWISS_EXTENT_LV95
+        self._center = ((sw[0] + sw[2]) / 2, (sw[1] + sw[3]) / 2)
+        self._res: Optional[float] = None
+        self._extent: Optional[Tuple[float, float, float, float]] = None
+        self._draw_mode = False
+        self._press: Optional[Tuple[int, int]] = None
+        self._press_center = self._center
+        self._press_lv95: Optional[Tuple[float, float]] = None
+        # Zuletzt geladenes Kartenbild + Ansicht (Mitte, Auflösung), für die es
+        # gilt. Referenz halten, sonst räumt Python die PhotoImage weg.
+        self._img: Optional[tk.PhotoImage] = None
+        self._img_view: Optional[Tuple[Tuple[float, float], float]] = None
+        self._preview: Optional[tk.PhotoImage] = None
+        self._preview_ratio: Optional[float] = None
+        self._fetch_job: Optional[str] = None
+        self._fetch_gen = 0
+
+        bar = ttk.Frame(self, padding=(8, 8, 8, 4))
+        bar.pack(fill="x")
+        self._draw_btn = ttk.Button(bar, text="Extent erfassen", command=self._toggle_draw)
+        self._draw_btn.pack(side="left", padx=(0, 4))
+        self._clear_btn = ttk.Button(bar, text="Extent aufheben",
+                                     command=self._clear_extent, state="disabled")
+        self._clear_btn.pack(side="left")
+        ttk.Button(bar, text="Abbrechen", command=self.destroy).pack(side="right")
+        self._search_btn = ttk.Button(bar, text="Suche ITEMs via Extent",
+                                      command=self._search, state="disabled")
+        self._search_btn.pack(side="right", padx=(0, 4))
+
+        self._canvas = tk.Canvas(self, bg=T["list"], highlightthickness=0, cursor="fleur")
+        self._canvas.pack(fill="both", expand=True, padx=8)
+
+        status = ttk.Frame(self, padding=(8, 4, 8, 8))
+        status.pack(fill="x")
+        self._extent_lbl = ttk.Label(status, text=self._NO_EXTENT_TEXT)
+        self._extent_lbl.pack(side="left")
+        ttk.Label(status, text="© swisstopo", style="Dim.TLabel",
+                  font=("Segoe UI", 8)).pack(side="right")
+        self._coord_lbl = ttk.Label(status, text="", style="Dim.TLabel", font=("Segoe UI", 8))
+        self._coord_lbl.pack(side="right", padx=(0, 16))
+
+        c = self._canvas
+        c.bind("<Configure>", self._on_resize)
+        c.bind("<ButtonPress-1>", self._on_press)
+        c.bind("<B1-Motion>", self._on_drag)
+        c.bind("<ButtonRelease-1>", self._on_release)
+        c.bind("<Motion>", self._on_motion)
+        # Mausrad am Fenster binden: Windows liefert es je nach Tk-Version an
+        # das Widget mit Fokus statt an jenes unter dem Mauszeiger.
+        self.bind("<MouseWheel>", self._on_wheel)
+        self.bind("<Escape>", lambda _e: self._on_escape())
+
+        self.transient(parent)
+        self.grab_set()
+        self.focus_set()
+
+    # ── Koordinaten Canvas <-> LV95 ──
+
+    def _size(self) -> Tuple[int, int]:
+        return self._canvas.winfo_width(), self._canvas.winfo_height()
+
+    def _to_px(self, e: float, n: float) -> Tuple[float, float]:
+        w, h = self._size()
+        return (w / 2 + (e - self._center[0]) / self._res,
+                h / 2 - (n - self._center[1]) / self._res)
+
+    def _to_lv95(self, x: float, y: float) -> Tuple[float, float]:
+        w, h = self._size()
+        return (self._center[0] + (x - w / 2) * self._res,
+                self._center[1] - (y - h / 2) * self._res)
+
+    def _view_extent(self) -> Tuple[float, float, float, float]:
+        w, h = self._size()
+        e0, n1 = self._to_lv95(0, 0)
+        e1, n0 = self._to_lv95(w, h)
+        return (e0, n0, e1, n1)
+
+    # ── Navigation ──
+
+    def _fit_swiss(self):
+        w, h = self._size()
+        sw = SWISS_EXTENT_LV95
+        self._center = ((sw[0] + sw[2]) / 2, (sw[1] + sw[3]) / 2)
+        self._res = max((sw[2] - sw[0]) / max(w, 1), (sw[3] - sw[1]) / max(h, 1))
+
+    def _on_resize(self, _event):
+        if self._res is None:
+            self._fit_swiss()
+        self._redraw()
+        self._schedule_fetch()
+
+    def _on_wheel(self, event):
+        if self._res is None:
+            return
+        # Mausposition relativ zur Karte (Ereignis kommt vom Fenster)
+        x = event.x_root - self._canvas.winfo_rootx()
+        y = event.y_root - self._canvas.winfo_rooty()
+        w, h = self._size()
+        if not (0 <= x < w and 0 <= y < h):
+            return
+        factor = 1 / self._ZOOM_STEP if event.delta > 0 else self._ZOOM_STEP
+        new_res = min(max(self._res * factor, self._RES_MIN), self._RES_MAX)
+        if new_res == self._res:
+            return
+        # Punkt unter dem Mauszeiger bleibt an Ort
+        e, n = self._to_lv95(x, y)
+        self._res = new_res
+        self._center = (e - (x - w / 2) * new_res, n + (y - h / 2) * new_res)
+        self._redraw()
+        self._schedule_fetch()
+
+    def _on_press(self, event):
+        self._press = (event.x, event.y)
+        self._press_center = self._center
+        self._press_lv95 = self._to_lv95(event.x, event.y) if self._res else None
+
+    def _on_drag(self, event):
+        if self._press is None or self._res is None:
+            return
+        if self._draw_mode:
+            e0, n0 = self._press_lv95
+            e1, n1 = self._to_lv95(event.x, event.y)
+            self._extent = (min(e0, e1), min(n0, n1), max(e0, e1), max(n0, n1))
+        else:
+            dx, dy = event.x - self._press[0], event.y - self._press[1]
+            self._center = (self._press_center[0] - dx * self._res,
+                            self._press_center[1] + dy * self._res)
+        self._redraw()
+
+    def _on_release(self, event):
+        if self._press is None:
+            return
+        dx, dy = abs(event.x - self._press[0]), abs(event.y - self._press[1])
+        self._press = None
+        if self._draw_mode:
+            if dx < self._MIN_RECT_PX or dy < self._MIN_RECT_PX:
+                self._extent = None   # nur geklickt, nicht aufgezogen
+            else:
+                self._set_draw_mode(False)
+            self._refresh_extent_info()
+            self._redraw()
+        elif dx or dy:
+            self._schedule_fetch()
+
+    def _on_motion(self, event):
+        if self._res is not None:
+            e, n = self._to_lv95(event.x, event.y)
+            self._coord_lbl.config(text=f"E {_fmt_lv95(e)}   N {_fmt_lv95(n)}")
+
+    def _on_escape(self):
+        if self._draw_mode:
+            self._set_draw_mode(False)
+        else:
+            self.destroy()
+
+    # ── Rechteck ──
+
+    def _toggle_draw(self):
+        self._set_draw_mode(not self._draw_mode)
+
+    def _set_draw_mode(self, on: bool):
+        self._draw_mode = on
+        self._draw_btn.config(style="Amber.TButton" if on else "TButton")
+        self._canvas.config(cursor="crosshair" if on else "fleur")
+        if on:
+            self._extent_lbl.config(
+                text="Extent mit gedrückter linker Maustaste als Rechteck aufziehen (Esc = abbrechen)")
+        else:
+            self._refresh_extent_info()
+
+    def _clear_extent(self):
+        """Löscht das erfasste Rechteck (die Kartenansicht bleibt)."""
+        self._extent = None
+        self._set_draw_mode(False)
+        self._redraw()
+
+    def _refresh_extent_info(self):
+        if self._extent:
+            self._extent_lbl.config(text="Extent: " + _fmt_extent(self._extent))
+            self._search_btn.config(state="normal", style="Green.TButton")
+            self._clear_btn.config(state="normal", style="Amber.TButton")
+        else:
+            self._extent_lbl.config(text=self._NO_EXTENT_TEXT)
+            self._search_btn.config(state="disabled", style="TButton")
+            self._clear_btn.config(state="disabled", style="TButton")
+
+    def _search(self):
+        if not self._extent:
+            return
+        extent = self._extent
+        self.destroy()
+        self._on_search(extent)
+
+    # ── Darstellung ──
+
+    def _current_image(self) -> Optional[tk.PhotoImage]:
+        """Kartenbild passend zur aktuellen Auflösung. Bis die neue Karte
+        geladen ist, dient nach dem Zoomen das alte Bild als ganzzahlig
+        vergrösserte/verkleinerte Vorschau (PhotoImage skaliert nur ganzzahlig)."""
+        if self._img is None or self._img_view is None:
+            return None
+        ratio = self._img_view[1] / self._res
+        if abs(ratio - 1) < 1e-6:
+            return self._img
+        if self._preview_ratio is None or abs(self._preview_ratio - ratio) > 1e-6:
+            self._preview, self._preview_ratio = None, ratio
+            if abs(ratio - 2) < 1e-6:
+                self._preview = self._img.zoom(2)
+            elif ratio < 1 and abs(1 / ratio - round(1 / ratio)) < 1e-6 and 1 / ratio <= 8:
+                self._preview = self._img.subsample(int(round(1 / ratio)))
+        return self._preview
+
+    def _redraw(self):
+        c = self._canvas
+        c.delete("all")
+        if self._res is None:
+            return
+        img = self._current_image()
+        if img is not None:
+            x, y = self._to_px(*self._img_view[0])
+            c.create_image(x, y, image=img, anchor="center")
+        else:
+            w, h = self._size()
+            c.create_text(w / 2, h / 2, text="Landeskarte lädt …",
+                          fill=self._T["fg_dim"], font=("Segoe UI", 10))
+        if self._extent:
+            e0, n0, e1, n1 = self._extent
+            x0, y0 = self._to_px(e0, n1)
+            x1, y1 = self._to_px(e1, n0)
+            c.create_rectangle(x0, y0, x1, y1, outline=self._RECT_COLOR, width=2)
+
+    def _schedule_fetch(self):
+        if self._fetch_job is not None:
+            self.after_cancel(self._fetch_job)
+        self._fetch_job = self.after(self._FETCH_DELAY_MS, self._fetch)
+
+    def _fetch(self):
+        self._fetch_job = None
+        w, h = self._size()
+        if self._res is None or w < 10 or h < 10:
+            return
+        self._fetch_gen += 1
+        args = (self._fetch_gen, self._view_extent(), w, h, self._center, self._res)
+        threading.Thread(target=self._worker_fetch, args=args, daemon=True).start()
+
+    def _worker_fetch(self, gen, extent, w, h, center, res):
+        # Nur HTTP im Thread; das PhotoImage entsteht im GUI-Thread (Tk ist
+        # nicht thread-safe).
+        try:
+            data, err = fetch_basemap_png(extent, w, h), None
+        except Exception as exc:
+            data, err = None, exc
+        try:
+            self.after(0, lambda: self._show_map(gen, data, err, center, res))
+        except (RuntimeError, tk.TclError):
+            pass  # Fenster bzw. GUI inzwischen geschlossen
+
+    def _show_map(self, gen, data, err, center, res):
+        try:
+            if not self.winfo_exists() or gen != self._fetch_gen:
+                return  # Fenster zu oder inzwischen weiter navigiert
+        except tk.TclError:
+            return
+        if err is not None:
+            self._coord_lbl.config(text=f"Landeskarte nicht geladen: {err}")
+            return
+        try:
+            img = tk.PhotoImage(master=self, data=base64.b64encode(data).decode("ascii"))
+        except tk.TclError as exc:
+            self._coord_lbl.config(text=f"Landeskarte nicht lesbar: {exc}")
+            return
+        self._img, self._img_view = img, (center, res)
+        self._preview, self._preview_ratio = None, None
+        self._redraw()
+
+
 # ─── Haupt-Applikation ────────────────────────────────────────────────────────
 
 class StacMonitorApp(tk.Tk):
 
     _COLS      = ("sel", "area", "status", "typ", "groesse", "geaendert")
-    _COL_HEADS = {"sel": "Auswahl", "area": "Area", "status": "Status", "typ": "Typ / Ext.",
+    _COL_HEADS = {"#0": "Item / Asset",
+                  "sel": "Auswahl", "area": "Area", "status": "Status", "typ": "Typ / Ext.",
                   "groesse": "Grösse", "geaendert": "Geändert"}
+    # Pfeil im Spaltenkopf der aktiven Sortierspalte (Key: absteigend?)
+    _SORT_ARROW = {True: "  ▼", False: "  ▲"}
     _COL_W     = {"sel": 90, "area": 180, "status": 100, "typ": 90,
                   "groesse": 90, "geaendert": 105}
 
@@ -402,6 +764,8 @@ class StacMonitorApp(tk.Tk):
     _DESELECT_ALL_BTN_LABEL = "Alles abwählen"
     _COLLAPSE_ALL_BTN_LABEL = "Alle einklappen"
     _EXPAND_ALL_BTN_LABEL   = "Alle aufklappen"
+    _EXTENT_BTN_LABEL       = "Area Extent wählen"
+    _EXTENT_CLEAR_BTN_LABEL = "Aktuellen Extent aufheben"
     _VIEWER_WIN_BTN_LABEL      = "GUI Viewer öffnen"
     _VIEWER_DESELECT_BTN_LABEL = "Viewer: nur 1 Asset – abwählen"
     # Items mit dieser Zeichenfolge im Namen (Tagesübersicht-Items mit
@@ -438,6 +802,15 @@ class StacMonitorApp(tk.Tk):
         # dazu im Zustand "expanded".
         self._all_expanded: bool = True
 
+        # Sortierung per Klick auf einen Spaltenkopf. None = Standardreihenfolge
+        # (Aufnahmedatum absteigend, Assets alphabetisch, siehe _populate_tree).
+        # Bleibt über Filterwechsel und Neuladen hinweg erhalten.
+        self._sort_col: Optional[str] = None
+        self._sort_desc: bool = True
+        # Item-Knoten in Standardreihenfolge – Ausgangsbasis jeder Sortierung,
+        # damit gleichwertige Einträge stets in derselben Folge erscheinen.
+        self._item_order: List[str] = []
+
         # Baum-Metadaten: tree_iid → dict mit kind/item_id/asset_key/href/item
         self._nodes: Dict[str, Dict] = {}
         # Prüfergebnisse: {item_id: {asset_key: {status, size_bytes, last_modified}}}
@@ -456,6 +829,12 @@ class StacMonitorApp(tk.Tk):
         # Toggle für "Assets ohne Description" – Zulieferung für
         # topo-STACassetEditor (reine href-Liste via "Asset-Download")
         self._show_no_desc: bool = False
+        # Räumlicher Filter: Rechteck (E_min, N_min, E_max, N_max) in LV95 aus
+        # dem ExtentDialog, None = kein Extent-Filter. Bleibt beim Neuladen
+        # erhalten (wie Jahr/Area). _extent_cache hält die Treffer bis sich
+        # Item-Liste oder Extent ändern (siehe _extent_item_ids).
+        self._extent: Optional[Tuple[float, float, float, float]] = None
+        self._extent_cache: Optional[Tuple] = None
 
         # Lade-Spinner im "ITEM-Liste laden"-Button
         self._spinner_job: Optional[str] = None
@@ -529,18 +908,6 @@ class StacMonitorApp(tk.Tk):
         self._build_stats(stac_tab)
         self._build_tree(stac_tab)
 
-    def _optional_label(self, parent, text):
-        """Label mit einem '[...]'-Zusatz (z.B. '[optional]') kursiv und
-        etwas kleiner als der Haupttext – ttk.Label kann keinen gemischten
-        Font in einem Widget darstellen, daher zwei Labels in einem Frame."""
-        base, _, bracket = text.partition("[")
-        frame = ttk.Frame(parent)
-        ttk.Label(frame, text=base).pack(side="left")
-        if bracket:
-            ttk.Label(frame, text="[" + bracket,
-                      font=("Segoe UI", 8, "italic")).pack(side="left")
-        return frame
-
     def _build_environment(self, parent):
         sec = ttk.LabelFrame(parent, text="1   Umgebung",
                              padding=8, style="Section.TLabelframe")
@@ -587,51 +954,65 @@ class StacMonitorApp(tk.Tk):
                 row=0, column=col, sticky="w", padx=(0, 12))
             col += 1
 
-        # Jahr + Area
-        self._optional_label(sec, "Jahr [optional]:").grid(
-            row=1, column=0, sticky="w", pady=(6, 0))
+        # Jahr und Area je in einer eigenen Zeile: Jahr-Hinweis und Extent-
+        # Button hätten nebeneinander in der Mindestbreite (1040 px) keinen
+        # Platz. Der Rest jeder Zeile ist ein Frame über die Spalten 1–4, damit
+        # er die Grid-Spalten nicht verbreitert (sonst rücken die Auftragstyp-
+        # Radiobuttons auseinander).
+        ttk.Label(sec, text="Jahr:").grid(
+            row=1, column=0, sticky="w", padx=(0, 8), pady=(6, 0))
+        year_row = ttk.Frame(sec)
+        year_row.grid(row=1, column=1, columnspan=4, sticky="w", pady=(6, 0))
+        # Ein Jahr ("2025") oder ein Zeitraum ("2021-2025"), siehe _parse_year_filter
         self._year_var = tk.StringVar()
         self._year_var.trace_add("write", lambda *_: self._apply_filters())
-        ttk.Entry(sec, textvariable=self._year_var, width=8).grid(
-            row=1, column=1, sticky="w", pady=(6, 0))
+        ttk.Entry(year_row, textvariable=self._year_var, width=11).pack(side="left")
+        ttk.Label(year_row, text='Zeitraum "Jahr-Jahr" möglich',
+                  font=("Segoe UI", 8), style="Dim.TLabel").pack(side="left", padx=(8, 0))
 
-        self._optional_label(sec, "Area [optional]:").grid(
-            row=1, column=2, sticky="w", padx=(16, 6), pady=(6, 0))
+        ttk.Label(sec, text="Area:").grid(
+            row=2, column=0, sticky="w", padx=(0, 8), pady=(6, 0))
+        area_row = ttk.Frame(sec)
+        area_row.grid(row=2, column=1, columnspan=4, sticky="w", pady=(6, 0))
         self._area_var = tk.StringVar()
         self._area_var.trace_add("write", lambda *_: self._apply_filters())
-        ttk.Entry(sec, textvariable=self._area_var, width=20).grid(
-            row=1, column=3, sticky="w", pady=(6, 0))
+        ttk.Entry(area_row, textvariable=self._area_var, width=20).pack(side="left")
+        # Räumlicher Filter per Rechteck auf der Landeskarte (Toggle: aktiv
+        # amber "Aktuellen Extent aufheben", siehe _on_extent_btn)
+        self._extent_btn = ttk.Button(
+            area_row, text=self._EXTENT_BTN_LABEL, command=self._on_extent_btn)
+        self._extent_btn.pack(side="left", padx=(8, 0))
 
         # Item-ID / Suche (eigene Zeile)
-        self._optional_label(sec, "Item-ID / Suche [optional]:").grid(
-            row=2, column=0, sticky="w", pady=(6, 0))
+        ttk.Label(sec, text="Item-ID / Suche:").grid(
+            row=3, column=0, sticky="w", padx=(0, 8), pady=(6, 0))
         self._search_var = tk.StringVar()
         self._search_var.trace_add("write", lambda *_: self._apply_filters())
         ttk.Entry(sec, textvariable=self._search_var, width=34).grid(
-            row=2, column=1, columnspan=2, sticky="w", pady=(6, 0))
+            row=3, column=1, columnspan=2, sticky="w", pady=(6, 0))
         ttk.Label(sec, text="Teilstring genügt  (für direkten Abruf: vollständige ID)",
                   font=("Segoe UI", 8), style="Dim.TLabel").grid(
-            row=2, column=3, sticky="w", padx=(8, 0), pady=(6, 0))
+            row=3, column=3, sticky="w", padx=(8, 0), pady=(6, 0))
 
         # Suchfeld gleich mit dem Default-Auftragstyp vorbefüllen (Radiobutton-Command
         # feuert sonst erst bei einem tatsächlichen Klick, nicht bei der Vorauswahl).
         self._on_auftragstyp_change()
 
         # Asset-Key (analog topo-STACdelete)
-        self._optional_label(sec, "Asset-Key [optional]:").grid(
-            row=3, column=0, sticky="w", pady=(6, 0))
+        ttk.Label(sec, text="Asset-Key:").grid(
+            row=4, column=0, sticky="w", padx=(0, 8), pady=(6, 0))
         self._asset_filter_var = tk.StringVar()
         self._asset_filter_var.trace_add("write", lambda *_: self._apply_filters())
         ttk.Entry(sec, textvariable=self._asset_filter_var, width=34).grid(
-            row=3, column=1, columnspan=2, sticky="w", pady=(6, 0))
+            row=4, column=1, columnspan=2, sticky="w", pady=(6, 0))
         ttk.Label(sec, text='Teilstring im Key oder Dateinamen, z.B. "nrgb" oder "16bit"',
                   font=("Segoe UI", 8), style="Dim.TLabel").grid(
-            row=3, column=3, sticky="w", padx=(8, 0), pady=(6, 0))
+            row=4, column=3, sticky="w", padx=(8, 0), pady=(6, 0))
 
         # Dateiendung
-        ttk.Label(sec, text="Dateiendung:").grid(row=4, column=0, sticky="w", pady=(6, 0))
+        ttk.Label(sec, text="Dateiendung:").grid(row=5, column=0, sticky="w", padx=(0, 8), pady=(6, 0))
         ext_frame = ttk.Frame(sec)
-        ext_frame.grid(row=4, column=1, columnspan=4, sticky="w", pady=(6, 0))
+        ext_frame.grid(row=5, column=1, columnspan=4, sticky="w", pady=(6, 0))
         self._ext_vars: List[Tuple[tk.BooleanVar, List[str]]] = []
         for label, exts in EXT_PRESETS:
             var = tk.BooleanVar(value=False)
@@ -781,14 +1162,20 @@ class StacMonitorApp(tk.Tk):
         self._error_filter_var.trace_add("write", lambda *_: self._sync_faulty_btn())
 
         self._tree = ttk.Treeview(
-            frame, columns=self._COLS, show="tree headings", selectmode="browse")
+            # "extended": Zeilen markieren wie im Windows Explorer (Klick,
+            # Ctrl+Klick = hinzufügen/entfernen, Shift+Klick = Bereich). Ein
+            # Klick auf den Auswahl-Kreis einer markierten Zeile wählt alle
+            # markierten Zeilen aus (siehe _on_tree_click).
+            frame, columns=self._COLS, show="tree headings", selectmode="extended")
 
         self._tree.column("#0", width=620, minwidth=500, stretch=False)
-        self._tree.heading("#0", text="Item / Asset")
         for col in self._COLS:
             self._tree.column(col, width=self._COL_W[col],
                               minwidth=55, stretch=False, anchor="center")
-            self._tree.heading(col, text=self._COL_HEADS[col])
+        # Spaltenköpfe sind klickbar -> Sortierung (siehe _on_heading_click)
+        for col in ("#0",) + self._COLS:
+            self._tree.heading(col, text=self._COL_HEADS[col],
+                               command=lambda c=col: self._on_heading_click(c))
 
         vsb = ttk.Scrollbar(frame, orient="vertical",   command=self._tree.yview)
         hsb = ttk.Scrollbar(frame, orient="horizontal", command=self._tree.xview)
@@ -1363,10 +1750,23 @@ class StacMonitorApp(tk.Tk):
         items = self._all_items
         if search:
             items = filter_items(items, search)
+        year_range = _parse_year_filter(year) if year else None
         if year:
-            items = [it for it in items if stac_item_year(it) == year]
+            if year_range is None:
+                # Ungültige bzw. unvollständige Eingabe -> keine Treffer
+                # (Hinweis zum Format in der Statuszeile, siehe unten)
+                items = []
+            else:
+                lo, hi = year_range
+                def _in_range(it):
+                    y = stac_item_year(it)
+                    return bool(y) and lo <= int(y) <= hi
+                items = [it for it in items if _in_range(it)]
         if area:
             items = [it for it in items if area.lower() in stac_item_area(it).lower()]
+        if self._extent:
+            hits = self._extent_item_ids()
+            items = [it for it in items if it["id"] in hits]
         if exts or terms or errors_only or no_desc:
             def _has_match(it):
                 iid = it["id"]
@@ -1389,14 +1789,67 @@ class StacMonitorApp(tk.Tk):
 
         self._visible_items = items
         self._populate_tree(items, exts, terms, errors_only)
+        if year and year_range is None:
+            self._stats_lbl.configure(
+                text=f"Jahr «{year}» nicht erkannt – Format: 2025 oder 2021-2025")
         # Nach jeder Filteränderung neu bewerten: ein Extension-Filter kann die
         # fehlerhaften Assets aus- oder wieder einblenden.
         self._sync_faulty_btn()
+
+    # ── Räumlicher Filter (Extent) ────────────────────────────────────────────
+
+    def _on_extent_btn(self):
+        """Toggle: ohne Extent öffnet der Button die Landeskarte zum Erfassen,
+        bei aktivem Extent hebt er den Filter auf."""
+        if self._extent:
+            self._extent = None
+            self._log_write("[Extent] Filter aufgehoben.\n")
+            self._refresh_extent_btn()
+            self._apply_filters()
+        else:
+            ExtentDialog(self, self._dark, on_search=self._set_extent)
+
+    def _set_extent(self, extent: Tuple[float, float, float, float]):
+        self._extent = extent
+        self._refresh_extent_btn()
+        self._log_write(f"[Extent] {_fmt_extent(extent)}\n")
+        if not self._all_items:
+            self._log_write("[Extent] Noch keine Items geladen – der Filter gilt "
+                            "ab «ITEM-Liste laden».\n")
+            return
+        self._apply_filters()
+        self._log_write(f"[Extent] {len(self._extent_item_ids())} der "
+                        f"{len(self._all_items)} geladenen Items liegen im Extent, "
+                        f"{len(self._visible_items)} davon passen zu den übrigen Filtern.\n")
+
+    def _refresh_extent_btn(self):
+        self._extent_btn.config(
+            text=self._EXTENT_CLEAR_BTN_LABEL if self._extent else self._EXTENT_BTN_LABEL,
+            style="Amber.TButton" if self._extent else "TButton")
+
+    def _extent_item_ids(self) -> Set[str]:
+        """IDs der geladenen Items, deren Geometrie den Extent schneidet.
+        Zwischengespeichert, bis sich Item-Liste oder Extent ändern – die
+        Filterfelder rufen _apply_filters bei jedem Tastendruck auf."""
+        items = self._all_items
+        c = self._extent_cache
+        if (c is None or c[0] is not items or c[1] != len(items)
+                or c[2] != self._extent):
+            hits = set()
+            for it in items:
+                try:
+                    if item_intersects_extent(it, self._extent):
+                        hits.add(it["id"])
+                except (TypeError, ValueError, IndexError, KeyError):
+                    pass  # unbrauchbare Geometrie: räumlich nicht zuordenbar
+            self._extent_cache = c = (items, len(items), self._extent, hits)
+        return c[3]
 
     def _populate_tree(self, items: List[Dict], exts: List[str], terms: List[str],
                         errors_only: bool = False):
         self._tree.delete(*self._tree.get_children())
         self._nodes.clear()
+        self._item_order = []
 
         if not items:
             self._stats_lbl.configure(text="Keine Items nach aktuellem Filter.")
@@ -1440,6 +1893,7 @@ class StacMonitorApp(tk.Tk):
                                       "", "", f"{len(asset_keys)} Assets", ""),
                               tags=(self._item_tag(item_glyph == self._CHK_ON),), open=True)
             self._nodes[node_id] = {"kind": "item", "item_id": iid, "item": item}
+            self._item_order.append(node_id)
 
             item_info = self._asset_info.get(iid, {})
             for ak in sorted(asset_keys):
@@ -1465,6 +1919,9 @@ class StacMonitorApp(tk.Tk):
                     "href": href, "item": item,
                 }
 
+        # Gewählte Spaltensortierung auch nach Filterwechsel/Neuladen beibehalten
+        self._apply_sort()
+
         n = len(sorted_items)
         self._stats_lbl.configure(
             text=f"{n} Item(s)  |  {total_assets} Asset(s)  "
@@ -1475,6 +1932,104 @@ class StacMonitorApp(tk.Tk):
         self._refresh_expand_toggle_btn()
         self._toggle_tree_buttons(True)
         self._refresh_create_links_btn(has_assets=total_assets > 0)
+
+    # ── Sortierung (Klick auf Spaltenkopf) ────────────────────────────────────
+
+    def _on_heading_click(self, col: str):
+        """1. Klick auf eine Spalte sortiert absteigend, jeder weitere Klick
+        auf dieselbe Spalte kehrt die Richtung um. Eine andere Spalte startet
+        wieder absteigend."""
+        if self._sort_col == col:
+            self._sort_desc = not self._sort_desc
+        else:
+            self._sort_col, self._sort_desc = col, True
+        for c in ("#0",) + self._COLS:
+            text = self._COL_HEADS[c]
+            if c == self._sort_col:
+                text += self._SORT_ARROW[self._sort_desc]
+            self._tree.heading(c, text=text)
+        self._apply_sort()
+        self._tree.yview_moveto(0)
+
+    @staticmethod
+    def _sorted_by(nids: List[str], keys: Dict[str, object], desc: bool) -> List[str]:
+        """Stabile Sortierung von nids nach keys. Einträge ohne Wert (None,
+        z.B. noch nicht per HEAD geprüft) stehen unabhängig von der Richtung
+        am Ende, damit sie die eigentlichen Werte nicht verdrängen."""
+        present = [n for n in nids if keys[n] is not None]
+        missing = [n for n in nids if keys[n] is None]
+        # reverse=True erhält die Stabilität (gleiche Keys behalten ihre Folge)
+        present.sort(key=keys.__getitem__, reverse=desc)
+        return present + missing
+
+    def _asset_sort_key(self, nid: str, col: str):
+        d = self._nodes[nid]
+        if col == "#0":
+            return d["asset_key"].lower()
+        if col == "sel":
+            return int(self._is_checked(nid))
+        if col in ("area", "typ"):
+            # Textspalten: angezeigten Wert verwenden ("–"/leer = kein Wert)
+            txt = str(self._tree.set(nid, col)).strip()
+            return txt.lower() if txt and txt != "–" else None
+        info = self._asset_info.get(d["item_id"], {}).get(d["asset_key"]) or {}
+        if col == "status":
+            return _status_sort_key(info.get("status"))
+        if col == "groesse":
+            return info.get("size_bytes")
+        if col == "geaendert":
+            return _lm_sort_key(info.get("last_modified"))
+        return None
+
+    def _item_sort_key(self, nid: str, col: str, child_keys: List):
+        """Sortierwert eines Items. Für die Asset-Spalten aus den (sichtbaren)
+        Assets abgeleitet: Grösse = Summe, Geändert = jüngstes Datum, Status =
+        schlechtester Status, Typ = Liste der vorkommenden Endungen."""
+        d = self._nodes[nid]
+        if col == "#0":
+            return d["item_id"].lower()
+        if col == "sel":
+            return {self._CHK_ON: 2, self._CHK_PARTIAL: 1}.get(
+                self._tree.set(nid, "sel"), 0)
+        if col == "area":
+            return stac_item_area(d["item"]).lower() or None
+        vals = [k for k in child_keys if k is not None]
+        if not vals:
+            return None
+        if col == "groesse":
+            return sum(vals)
+        if col == "typ":
+            return ",".join(sorted(set(vals)))
+        return max(vals)
+
+    def _apply_sort(self):
+        """Ordnet die bestehenden Baumknoten nach self._sort_col um. Kein
+        Neuaufbau: Auswahl, Auf-/Zuklapp-Zustand und Prüfergebnisse bleiben
+        erhalten. set_children ersetzt die Kinderliste in einem Tcl-Aufruf
+        (dieselben Knoten, nur neue Reihenfolge) – auch bei Tausenden Items
+        schnell. Die Assets eines Items folgen derselben Spalte."""
+        col = self._sort_col
+        if not col or not self._item_order:
+            return
+        desc = self._sort_desc
+        try:
+            item_keys: Dict[str, object] = {}
+            for nid in self._item_order:
+                # Ausgangsbasis: Standardfolge der Assets (alphabetisch)
+                children = sorted(self._tree.get_children(nid),
+                                  key=lambda n: self._nodes[n]["asset_key"])
+                child_keys = {n: self._asset_sort_key(n, col) for n in children}
+                if len(children) > 1:
+                    self._tree.set_children(
+                        nid, *self._sorted_by(children, child_keys, desc))
+                item_keys[nid] = self._item_sort_key(
+                    nid, col, list(child_keys.values()))
+            self._tree.set_children(
+                "", *self._sorted_by(self._item_order, item_keys, desc))
+        except (tk.TclError, KeyError, TypeError) as exc:
+            # Sortierung ist reine Komfortfunktion – bei Fehlern Ansicht
+            # unverändert lassen statt die GUI zu blockieren.
+            self._log_write(f"[Sortierung] Fehler bei Spalte '{col}': {exc}\n")
 
     def _refresh_create_links_btn(self, has_assets: bool):
         """Beschriftung + Farbe des Export-Buttons an den Modus anpassen:
@@ -1642,7 +2197,12 @@ class StacMonitorApp(tk.Tk):
         if not d:
             return
 
-        if d["kind"] == "asset":
+        marked = self._tree.selection()
+        if row in marked and len(marked) > 1:
+            # Kreis einer von mehreren markierten Zeilen: alle markierten
+            # Zeilen gemeinsam aus-/abwählen (Items samt ihren Assets)
+            self._toggle_marked_rows(marked)
+        elif d["kind"] == "asset":
             self._checked[row] = not self._is_checked(row)
             vals = list(self._tree.item(row, "values"))
             vals[0] = self._chk_glyph(row)
@@ -1661,6 +2221,25 @@ class StacMonitorApp(tk.Tk):
             self._refresh_item_glyph(d["item_id"])
         self._refresh_select_toggle_btn()
         return "break"
+
+    def _toggle_marked_rows(self, rows):
+        """Auswahl für mehrere markierte Zeilen: ein Item zählt mit allen
+        seinen angezeigten Assets, ein Asset für sich. Ist noch nicht alles
+        davon ausgewählt, wird alles ausgewählt, sonst alles abgewählt – ein
+        zweiter Klick macht den ersten also rückgängig."""
+        asset_nids: Dict[str, None] = {}   # geordnet und ohne Doppelte
+        for r in rows:
+            d = self._nodes.get(r)
+            if not d:
+                continue
+            if d["kind"] == "asset":
+                asset_nids[r] = None
+            else:
+                asset_nids.update(dict.fromkeys(self._tree.get_children(r)))
+        new_state = not all(self._is_checked(n) for n in asset_nids)
+        for nid in asset_nids:
+            self._checked[nid] = new_state
+        self._update_rows(list(asset_nids))
 
     def _toggle_select_all(self):
         """Toggle-Button: solange irgendetwas ausgewählt ist, wählt ein Klick
@@ -1833,6 +2412,9 @@ class StacMonitorApp(tk.Tk):
         self.after(0, lambda: self._check_btn.config(state="normal", style="Green.TButton"))
         self.after(0, self._enable_error_filter_btn)
         self.after(0, lambda: self._refresh_stats(ok_cnt, err_cnt, tot_sz))
+        # Aktive Sortierung mit den neuen Prüfwerten (Status/Grösse/Datum)
+        # nachziehen – läuft nach allen oben eingereihten Zeilen-Updates.
+        self.after(0, self._apply_sort)
 
     def _update_checked_asset_row(self, nid: str, stxt: str, sz_txt: str,
                                   lm_txt: str, tag: str):
@@ -1864,7 +2446,9 @@ class StacMonitorApp(tk.Tk):
         row = self._tree.identify_row(event.y)
         if not row:
             return
-        self._tree.selection_set(row)
+        # Rechtsklick in eine Mehrfachmarkierung behält diese bei (Explorer)
+        if row not in self._tree.selection():
+            self._tree.selection_set(row)
         d = self._nodes.get(row, {})
         self._ctx.delete(0, "end")
 

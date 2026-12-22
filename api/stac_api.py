@@ -759,6 +759,134 @@ def _ensure_wgs84(geometry: Optional[Dict], bbox: Optional[List[float]]) -> Tupl
     return neue_geometry, neue_bbox
 
 
+# ─── Räumlicher Filter (Extent in LV95) ───────────────────────────────────────
+
+# Landeskarte als Basiskarte der Extent-Auswahl. WMS statt WMTS: Tk kann ohne
+# Zusatzbibliothek (Pillow) nur PNG/GIF darstellen, die WMTS-Kacheln sind JPEG.
+_WMS_URL = "https://wms.geo.admin.ch/"
+BASEMAP_LAYER = "ch.swisstopo.pixelkarte-farbe"
+# Gesamtansicht Schweiz in LV95 (E_min, N_min, E_max, N_max)
+SWISS_EXTENT_LV95 = (2_480_000.0, 1_070_000.0, 2_840_000.0, 1_300_000.0)
+
+Extent = Tuple[float, float, float, float]
+Ring = List[Tuple[float, float]]
+
+
+def fetch_basemap_png(extent: Extent, width: int, height: int) -> bytes:
+    """Landeskarte per WMS-GetMap (EPSG:2056) als PNG für den Ausschnitt
+    extent (E_min, N_min, E_max, N_max) in width x height Pixel. Bei WMS 1.3.0
+    folgt die BBOX der Achsenreihenfolge des CRS – bei EPSG:2056 Ost, Nord."""
+    params = {
+        "SERVICE": "WMS", "VERSION": "1.3.0", "REQUEST": "GetMap",
+        "LAYERS": BASEMAP_LAYER, "STYLES": "", "CRS": "EPSG:2056",
+        "BBOX": ",".join("{:.1f}".format(v) for v in extent),
+        "WIDTH": int(width), "HEIGHT": int(height), "FORMAT": "image/png",
+    }
+    r = _request("get", _WMS_URL, params=params, verify=False, timeout=(15, 60))
+    r.raise_for_status()
+    # Fehler meldet der WMS als XML (ServiceException), teils mit Status 200
+    if not r.headers.get("Content-Type", "").startswith("image/png"):
+        raise ValueError("WMS-Antwort ist kein PNG: " + r.text[:200])
+    return r.content
+
+
+def _to_lv95(x: float, y: float) -> Tuple[float, float]:
+    """Punkt nach LV95: liegt er bereits im LV95-Wertebereich, unverändert,
+    sonst als WGS84 (lon, lat) per swisstopo-Näherungsformel (~1 m)."""
+    return (x, y) if _is_lv95_coord(x, y) else _wgs84_to_lv95(x, y)
+
+
+def item_rings_lv95(item: Dict) -> List[Ring]:
+    """Geometrie des Items als Ringe in LV95: Polygon/MultiPolygon als
+    Flächenringe, Point/MultiPoint als Ein-Punkt-'Ringe' (in der Collection
+    die grosse Mehrheit, v.a. RAM-Fotos). Andere Typen: bbox als Rechteck.
+    Leere Liste, wenn das Item weder Geometrie noch bbox hat (räumlich nicht
+    zuordenbar)."""
+    geom = item.get("geometry") or {}
+    coords = geom.get("coordinates") or []
+    gtype = geom.get("type")
+    if gtype == "Polygon":
+        rings = coords
+    elif gtype == "MultiPolygon":
+        rings = [ring for poly in coords for ring in poly]
+    elif gtype == "Point" and coords:
+        rings = [[coords]]
+    elif gtype == "MultiPoint":
+        rings = [[p] for p in coords]
+    else:
+        rings = []
+    rings = [[_to_lv95(p[0], p[1]) for p in ring] for ring in rings if ring]
+    if rings:
+        return rings
+    bbox = item.get("bbox") or []
+    if len(bbox) not in (4, 6):
+        return []
+    # 2D- oder 3D-bbox: [x_min, y_min, (z_min,) x_max, y_max, (z_max)]
+    half = len(bbox) // 2
+    x0, y0, x1, y1 = bbox[0], bbox[1], bbox[half], bbox[half + 1]
+    return [[_to_lv95(x0, y0), _to_lv95(x1, y0), _to_lv95(x1, y1), _to_lv95(x0, y1)]]
+
+
+def _segment_hits_extent(x0: float, y0: float, x1: float, y1: float,
+                         extent: Extent) -> bool:
+    """True, wenn die Strecke das Rechteck schneidet oder darin liegt
+    (Clipping nach Liang-Barsky)."""
+    e0, n0, e1, n1 = extent
+    dx, dy = x1 - x0, y1 - y0
+    t_in, t_out = 0.0, 1.0
+    for p, q in ((-dx, x0 - e0), (dx, e1 - x0), (-dy, y0 - n0), (dy, n1 - y0)):
+        if p == 0:
+            if q < 0:          # parallel zur Kante und ausserhalb
+                return False
+            continue
+        t = q / p
+        if p < 0:
+            t_in = max(t_in, t)
+        else:
+            t_out = min(t_out, t)
+        if t_in > t_out:
+            return False
+    return True
+
+
+def _point_in_rings(x: float, y: float, rings: List[Ring]) -> bool:
+    """Punkt-in-Polygon nach der Gerade-ungerade-Regel über alle Ringe –
+    Löcher (innere Ringe) werden damit korrekt ausgespart."""
+    inside = False
+    for ring in rings:
+        for (xi, yi), (xj, yj) in zip(ring, ring[-1:] + ring[:-1]):
+            if (yi > y) != (yj > y) and x < (xj - xi) * (y - yi) / (yj - yi) + xi:
+                inside = not inside
+    return inside
+
+
+def rings_intersect_extent(rings: List[Ring], extent: Extent) -> bool:
+    """True, wenn die Fläche das Rechteck schneidet oder berührt (wie der
+    bbox-Parameter der STAC-API: 'intersects', nicht 'within'). Entweder
+    verläuft eine Kante (teilweise) im Rechteck – das deckt auch Flächen ganz
+    im Rechteck ab – oder das Rechteck liegt ganz in der Fläche; dann liegt
+    auch sein Mittelpunkt darin. Ein-Punkt-Ringe (Punktgeometrie) ergeben
+    eine Kante der Länge 0, also einen Punkt-im-Rechteck-Test."""
+    e0, n0, e1, n1 = extent
+    pts = [p for ring in rings for p in ring]
+    if not pts:
+        return False
+    # Schneller Ausschluss über die Ausdehnung der Fläche
+    if (max(p[0] for p in pts) < e0 or min(p[0] for p in pts) > e1
+            or max(p[1] for p in pts) < n0 or min(p[1] for p in pts) > n1):
+        return False
+    for ring in rings:
+        for (x0, y0), (x1, y1) in zip(ring, ring[1:] + ring[:1]):
+            if _segment_hits_extent(x0, y0, x1, y1, extent):
+                return True
+    return _point_in_rings((e0 + e1) / 2, (n0 + n1) / 2, rings)
+
+
+def item_intersects_extent(item: Dict, extent: Extent) -> bool:
+    """True, wenn die Fläche des Items den Extent (LV95) schneidet."""
+    return rings_intersect_extent(item_rings_lv95(item), extent)
+
+
 # Präfix der Extension-Felder -> Schema-URI, für die Deklaration in
 # "stac_extensions". Die swisstopo-API liefert Extension-Felder (proj:epsg,
 # file:checksum), deklariert sie aber nicht – ohne Deklaration beanstanden

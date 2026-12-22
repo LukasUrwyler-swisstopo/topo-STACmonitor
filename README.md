@@ -23,12 +23,16 @@ abgekündigt – die Endpunkte stehen in `ENVIRONMENTS` in `api/stac_api.py`.
 ### Tab STAC
 
 3. Im GUI oben (Abschnitt 1): **Umgebung** wählen (Default PROD)
-4. Optional Filter setzen (Auftragstyp, Jahr, Area, Item-ID, Asset-Key,
-   Dateiendung tif/laz/jpg/kml/txt),
+4. Optional Filter setzen (Auftragstyp, Jahr bzw. Zeitraum, Area, Extent auf
+   der Landeskarte, Item-ID, Asset-Key, Dateiendung tif/laz/jpg/kml/txt),
    dann in Abschnitt 1 **ITEM-Liste laden** klicken (daneben:
    **STAC Browser öffnen**)
 5. In der Baumansicht die gewünschten Items/Assets per Checkbox auswählen
-   (oder **Alles auswählen**)
+   (oder **Alles auswählen**). Mehrere Zeilen lassen sich wie im Explorer
+   markieren und gemeinsam auswählen (siehe
+   [Zeilen markieren](#zeilen-markieren-ctrl--shift)); per Klick auf einen
+   Spaltenkopf lässt sich die Liste sortieren (siehe
+   [Sortieren](#sortieren-per-spaltenkopf))
 6. Im Bereich **STAC-Funktionen** (Details siehe
    [STAC-Funktionen](#stac-funktionen-button-leiste-unter-der-baumansicht)):
    - **Quality Check**: **Assets prüfen (HEAD)** für Status & Grösse,
@@ -51,14 +55,93 @@ abgekündigt – die Endpunkte stehen in `ENVIRONMENTS` in `api/stac_api.py`.
   Filter nach Auftragstyp, Jahr, Area, Item-ID, Asset-Key (Teilstring im
   Key oder Dateinamen, z.B. `nrgb`, `16bit`) und Dateiendung
   (tif, copc.laz/laz, jpg, kml, txt)
+- **Jahr** – ein einzelnes Jahr (`2025`) oder ein Zeitraum inkl. beider
+  Grenzjahre (`2021-2025`, Reihenfolge egal, also auch `2025-2021`; Hinweis
+  „Zeitraum "Jahr-Jahr" möglich“ neben dem Feld). Massgebend ist das
+  Aufnahmejahr aus der Item-ID. Eine nicht erkannte Eingabe zeigt keine Items
+  und meldet das Format in der Statuszeile
+- **Area Extent wählen** – räumlicher Filter per Rechteck auf der
+  Landeskarte (siehe [Extent auf der Landeskarte](#extent-auf-der-landeskarte))
 - **Auswahl per Checkbox** – einzelne Assets oder ganze Items, inkl.
   **Alles auswählen** / **Alles abwählen**
+- **Rechtsklick** auf eine Zeile: URL bzw. Item-ID kopieren, Asset im Browser
+  öffnen, Item-JSON anzeigen, Item im STAC Browser öffnen. **Doppelklick**:
+  Item im STAC Browser bzw. Asset-URL im Browser öffnen
+
+#### Extent auf der Landeskarte
+
+**Area Extent wählen** (neben dem Area-Feld) öffnet ein Fenster mit der
+Landeskarte von swisstopo (LV95):
+
+- **Navigation**: Mausrad = zoomen zum Mauszeiger, linke Maustaste ziehen =
+  verschieben. Das Fenster startet mit der ganzen Schweiz. Unten rechts
+  stehen die Koordinaten (E/N) unter dem Mauszeiger
+- **Extent erfassen** (aktiv amber), dann das Rechteck mit gedrückter
+  linker Maustaste aufziehen; Esc bricht ab. Ein neues Rechteck ersetzt das
+  alte. Unten steht der Extent in LV95 samt Grösse in km
+- **Extent aufheben** (amber, sobald ein Rechteck erfasst ist) löscht das
+  Rechteck wieder; die Kartenansicht bleibt
+- **Suche ITEMs via Extent** (grün, sobald ein Rechteck erfasst ist) schliesst
+  das Fenster und listet nur noch Items, deren Geometrie das Rechteck
+  **schneidet oder berührt** – kombiniert mit allen übrigen Filtern. Das Log
+  meldet, wie viele der geladenen Items im Extent liegen
+- Solange der Filter aktiv ist, heisst der Button **amber** „Aktuellen Extent
+  aufheben“; ein Klick löscht den Filter, danach steht wieder „Area Extent
+  wählen“. Der Extent bleibt wie Jahr/Area beim Neuladen der Liste erhalten
+
+Technik: Grundlage ist die Item-Geometrie (WGS84), per Näherungsformel von
+swisstopo nach LV95 umgerechnet (Genauigkeit ~1 m, ohne GDAL/pyproj). Flächen
+(Polygon/MultiPolygon, inkl. Löchern) werden exakt gegen das Rechteck
+geprüft, Punkte (in der Collection die Mehrheit, v.a. RAM-Fotos) auf „liegt
+im Rechteck“; ohne Geometrie dient die bbox. Die Karte kommt per WMS-GetMap
+(`ch.swisstopo.pixelkarte-farbe`, EPSG:2056) als PNG von wms.geo.admin.ch –
+Tk kann ohne Zusatzbibliothek kein JPEG (WMTS-Kacheln) anzeigen. Abruf über
+denselben Proxy wie die STAC-API.
+
+#### Zeilen markieren (Ctrl / Shift)
+
+Zeilen (Items und Assets) lassen sich wie im Windows Explorer markieren:
+**Klick** markiert eine Zeile, **Ctrl+Klick** fügt Zeilen hinzu bzw. nimmt
+sie weg, **Shift+Klick** markiert alle Zeilen von der ersten bis zur
+angeklickten. Ein Klick auf den **Auswahl-Kreis einer markierten Zeile**
+wählt alle markierten Zeilen auf einmal aus – ein markiertes Item mit allen
+seinen Assets, ein markiertes Asset für sich. Ein zweiter Klick wählt sie
+wieder ab. Der Kreis einer nicht markierten Zeile wirkt wie bisher nur auf
+diese Zeile.
+
+#### Sortieren per Spaltenkopf
+
+Jede Spalte der Baumansicht ist sortierbar: erster Klick **absteigend ▼**,
+jeder weitere Klick auf dieselbe Spalte kehrt die Richtung um (**▲**). Eine
+andere Spalte beginnt wieder absteigend. Ohne Klick gilt die
+Standardreihenfolge: Aufnahmedatum absteigend.
+
+- Die Assets innerhalb eines Items folgen derselben Spalte. Die Items selbst
+  werden nach einem Wert aus ihren Assets sortiert:
+
+  | Spalte | Item sortiert nach |
+  |---|---|
+  | Item / Asset | Item-ID (Assets: Asset-Key) |
+  | Auswahl | ganz ⬤ > teilweise ◐ > nicht ausgewählt ◯ |
+  | Area | Area des Items |
+  | Status | schlechtester Status: HTTP-Fehler > Timeout/Fehler > OK |
+  | Typ / Ext. | vorkommende Dateiendungen |
+  | Grösse | Summe der Assets |
+  | Geändert | jüngstes Änderungsdatum (sekundengenau) |
+
+- Leere Werte (z.B. „–“ vor der HEAD-Prüfung) stehen in beiden Richtungen
+  am Ende; gleiche Werte behalten die Standardreihenfolge
+- Die Sortierung bleibt bei Filterwechsel und Neuladen erhalten und wird nach
+  **Assets prüfen (HEAD)** mit den neuen Status-, Grössen- und Datumswerten
+  automatisch nachgezogen
+- Auswahl und auf-/zugeklappte Items bleiben beim Sortieren erhalten
 
 ### STAC-Funktionen (Button-Leiste unter der Baumansicht)
 
 - Gruppe **Quality Check**:
   - **Assets prüfen (HEAD)** – prüft Status, Dateigrösse und
-    Änderungsdatum der ausgewählten Assets. Assets über 50 GB (von
+    Änderungsdatum aller aufgelisteten Assets (alles, was der aktuelle Filter
+    zeigt, unabhängig von der Auswahl). Assets über 50 GB (von
     CloudFront normalerweise mit Fehler 400 gemeldet) werden korrekt als
     ✓ **>50GB** statt als Fehler erkannt
   - **Fehlerhafte anzeigen** – blendet die Baumansicht auf Assets mit
@@ -96,8 +179,7 @@ abgekündigt – die Endpunkte stehen in `ENVIRONMENTS` in `api/stac_api.py`.
   Assets direkt auf die eigene Festplatte (ein Unterordner pro Item). Assets
   über 50 GB werden automatisch in Teilstücken heruntergeladen, da sie sonst
   am CloudFront-Limit scheitern würden
-- Gruppe **ASSET Viewer** – ausgewählte GeoTIFFs bzw. Tagesübersichten
-  direkt in map.geo.admin.ch anzeigen:
+- Gruppe **ASSET Viewer** – ausgewählte Assets anzeigen:
   - **Link auf Kartenviewer** – öffnet die Ansicht im Browser
   - **GUI Viewer öffnen** – öffnet genau ein Asset in einem angedockten
     Viewer-Fenster: GeoTIFFs im Raster-Viewer, COPC im Punktwolken-Viewer,
@@ -227,8 +309,9 @@ Pixelwerte stimmen mit GDAL überein.
 
 ## Voraussetzungen
 
-- Python 3.11+ mit Tkinter (in der Standard-Windows-Installation enthalten)
-- Paket `requests` (`pip install requests`)
+- Python 3.6+ mit Tkinter (in der Standard-Windows-Installation enthalten) –
+  der Code bleibt bewusst 3.6-kompatibel für die Firmenumgebung
+- Paket `requests` (`pip install requests`; unter Python 3.6 höchstens 2.27)
 - Für das angedockte Viewer-Fenster: Google Chrome oder Microsoft Edge.
   Die Fenstersteuerung läuft über die Windows-API per `ctypes`
   (Standardbibliothek) – kein `pywin32`, keine Installation zur Laufzeit

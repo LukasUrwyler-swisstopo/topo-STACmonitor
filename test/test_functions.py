@@ -126,6 +126,49 @@ def test_item_area_none_found():
     assert api.stac_item_area(item) == ""
 
 
+# ─── stac_api: räumlicher Filter (Extent in LV95) ──────────────────────────
+
+# Quadrat 10 x 10 km mit Loch 4 x 4 km in der Mitte, direkt in LV95
+_E, _N = 2_640_000, 1_140_000
+_SQUARE = [[_E, _N], [_E + 10_000, _N], [_E + 10_000, _N + 10_000], [_E, _N + 10_000], [_E, _N]]
+_HOLE = [[_E + 3_000, _N + 3_000], [_E + 7_000, _N + 3_000], [_E + 7_000, _N + 7_000],
+         [_E + 3_000, _N + 7_000], [_E + 3_000, _N + 3_000]]
+_POLY_ITEM = {"geometry": {"type": "Polygon", "coordinates": [_SQUARE, _HOLE]}}
+
+
+def _ext(e0, n0, e1, n1):
+    return (_E + e0, _N + n0, _E + e1, _N + n1)
+
+
+@pytest.mark.parametrize("extent, expected", [
+    (_ext(-5_000, -5_000, 15_000, 15_000), True),   # Extent umschliesst Fläche
+    (_ext(8_000, 8_000, 9_000, 9_000), True),       # Extent ganz in der Fläche
+    (_ext(9_000, 4_000, 12_000, 5_000), True),      # schneidet eine Kante
+    (_ext(10_000, 0, 12_000, 2_000), True),         # berührt die Kante
+    (_ext(4_000, 4_000, 6_000, 6_000), False),      # ganz im Loch
+    (_ext(11_000, 0, 12_000, 2_000), False),        # daneben
+])
+def test_item_intersects_extent_polygon(extent, expected):
+    assert api.item_intersects_extent(_POLY_ITEM, extent) is expected
+
+
+def test_item_intersects_extent_point_wgs84():
+    # Aletschgletscher (WGS84) -> per Näherungsformel ~E 2'644'000 / N 1'144'000
+    item = {"geometry": {"type": "Point", "coordinates": [8.03, 46.50]}}
+    e, n = api._wgs84_to_lv95(8.03, 46.50)
+    assert api.item_intersects_extent(item, (e - 100, n - 100, e + 100, n + 100))
+    assert not api.item_intersects_extent(item, (e + 100, n - 100, e + 300, n + 100))
+
+
+def test_item_rings_fallback_to_bbox_and_empty():
+    item = {"geometry": None, "bbox": [8.0, 46.4, 8.1, 46.5]}
+    rings = api.item_rings_lv95(item)
+    assert len(rings) == 1 and len(rings[0]) == 4
+    assert all(api._is_lv95_coord(x, y) for x, y in rings[0])
+    assert api.item_rings_lv95({"geometry": None}) == []
+    assert not api.item_intersects_extent({"geometry": None}, api.SWISS_EXTENT_LV95)
+
+
 # ─── stac_api.build_stac_item (Extension-Deklaration / Normalisierung) ──────
 
 _PROJ_SCHEMA = "https://stac-extensions.github.io/projection/v1.1.0/schema.json"
@@ -267,6 +310,22 @@ def test_status_label_timeout():
 def test_status_label_other_error():
     text, tag = gui._status_label(-3)
     assert tag == "asset_warn"
+
+
+# ─── GUI_STACmonitor._parse_year_filter ────────────────────────────────────
+
+def test_year_filter_single_year():
+    assert gui._parse_year_filter("2025") == (2025, 2025)
+
+
+@pytest.mark.parametrize("text", ["2021-2025", "2025-2021", " 2021 - 2025 ", "2025–2021"])
+def test_year_filter_range_any_order(text):
+    assert gui._parse_year_filter(text) == (2021, 2025)
+
+
+@pytest.mark.parametrize("text", ["202", "2025-", "2025-20", "20a5", "2021/2025", "2021-2025-2026"])
+def test_year_filter_invalid_returns_none(text):
+    assert gui._parse_year_filter(text) is None
 
 
 # ─── GUI_STACmonitor._sync_faulty_btn ──────────────────────────────────────
