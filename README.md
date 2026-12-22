@@ -52,9 +52,9 @@ abgekündigt – die Endpunkte stehen in `ENVIRONMENTS` in `api/stac_api.py`.
 ### Tab STAC – Laden & Auswahl
 
 - **Items laden & filtern** – ganze Collection oder gezielt per Item-ID;
-  Filter nach Auftragstyp, Jahr, Area, Item-ID, Asset-Key (Teilstring im
-  Key oder Dateinamen, z.B. `nrgb`, `16bit`) und Dateiendung
-  (tif, copc.laz/laz, jpg, kml, txt)
+  Filter nach Auftragstyp, Jahr, Area, Extent (Rechteck auf der
+  Landeskarte), Item-ID, Asset-Key (Teilstring im Key oder Dateinamen, z.B.
+  `nrgb`, `16bit`) und Dateiendung (tif, copc.laz/laz, jpg, kml, txt)
 - **Jahr** – ein einzelnes Jahr (`2025`) oder ein Zeitraum inkl. beider
   Grenzjahre (`2021-2025`, Reihenfolge egal, also auch `2025-2021`; Hinweis
   „Zeitraum "Jahr-Jahr" möglich“ neben dem Feld). Massgebend ist das
@@ -77,14 +77,16 @@ Landeskarte von swisstopo (LV95):
   verschieben. Das Fenster startet mit der ganzen Schweiz. Unten rechts
   stehen die Koordinaten (E/N) unter dem Mauszeiger
 - **Extent erfassen** (aktiv amber), dann das Rechteck mit gedrückter
-  linker Maustaste aufziehen; Esc bricht ab. Ein neues Rechteck ersetzt das
-  alte. Unten steht der Extent in LV95 samt Grösse in km
+  linker Maustaste aufziehen; Esc bricht das Erfassen ab. Ein neues Rechteck
+  ersetzt das alte. Unten steht der Extent in LV95 samt Grösse in km
 - **Extent aufheben** (amber, sobald ein Rechteck erfasst ist) löscht das
   Rechteck wieder; die Kartenansicht bleibt
 - **Suche ITEMs via Extent** (grün, sobald ein Rechteck erfasst ist) schliesst
   das Fenster und listet nur noch Items, deren Geometrie das Rechteck
   **schneidet oder berührt** – kombiniert mit allen übrigen Filtern. Das Log
   meldet, wie viele der geladenen Items im Extent liegen
+- **Abbrechen** (oder Esc ausserhalb des Erfassens) schliesst das Fenster,
+  ohne einen Filter zu setzen
 - Solange der Filter aktiv ist, heisst der Button **amber** „Aktuellen Extent
   aufheben“; ein Klick löscht den Filter, danach steht wieder „Area Extent
   wählen“. Der Extent bleibt wie Jahr/Area beim Neuladen der Liste erhalten
@@ -107,7 +109,7 @@ angeklickten. Ein Klick auf den **Auswahl-Kreis einer markierten Zeile**
 wählt alle markierten Zeilen auf einmal aus – ein markiertes Item mit allen
 seinen Assets, ein markiertes Asset für sich. Ein zweiter Klick wählt sie
 wieder ab. Der Kreis einer nicht markierten Zeile wirkt wie bisher nur auf
-diese Zeile.
+diese Zeile. Ein Rechtsklick innerhalb der Markierung behält sie bei.
 
 #### Sortieren per Spaltenkopf
 
@@ -321,7 +323,9 @@ Pixelwerte stimmen mit GDAL überein.
 ## Einrichtung
 
 Zugangsdaten braucht der Monitor keine: Er liest nur (GET/HEAD), und die
-STAC-API von swisstopo/BGDI ist für Lesezugriffe öffentlich.
+STAC-API von swisstopo/BGDI ist für Lesezugriffe öffentlich – ebenso die
+Landeskarte (wms.geo.admin.ch / wmts.geo.admin.ch) für Extent-Auswahl und
+Raster-Viewer.
 
 Der Firmenproxy `proxy-bvcol.admin.ch:8080` ist in `api/stac_api.py`
 hinterlegt (`_DEFAULT_PROXY_URL`). Im Bundesnetz läuft der Zugriff
@@ -340,7 +344,7 @@ anlegen. Verwendet wird der erste Eintrag mit `"enabled": true`:
 | Datei | Zweck |
 |---|---|
 | `GUI_STACmonitor.py` | GUI-Anwendung (Tkinter) |
-| `api/stac_api.py` | STAC-API-Hilfsfunktionen (inkl. Download) |
+| `api/stac_api.py` | STAC-API-Hilfsfunktionen (inkl. Download, Landeskarte per WMS, Extent-Prüfung) |
 | `viewer/server.py` | Lokaler HTTP-Server für die eigenen Viewer |
 | `viewer/static/` | Punktwolken-Viewer (`pointcloud.html`), Raster-Viewer (`raster.html`) und mitgelieferte Bibliotheken (`vendor/`, mit Lizenzen) |
 | `test/test_functions.py` | Unit-Tests (pytest) |
